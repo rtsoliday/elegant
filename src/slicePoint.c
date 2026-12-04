@@ -290,6 +290,10 @@ void dump_slice_analysis(SLICE_POINT *slicePoint, long step, long pass, long n_p
   BEAM_SUMS *cpuSums = NULL;
 #  endif
 #endif
+#if defined(HAVE_GPU) && USE_MPI
+  /* SLICE on the device under MPI: the CPU's sums, with their MPI calls, on a read-only host copy */
+  long mpiHostCopy = 0, mpiSavedElementOnGpu = 0;
+#endif
 #if USE_MPI
   long particles_total;
 
@@ -336,6 +340,14 @@ void dump_slice_analysis(SLICE_POINT *slicePoint, long step, long pass, long n_p
     if (!particle && particles)
       bombElegant("NULL coordinate pointer passed to dump_slice_analysis", NULL);
   }
+
+#if defined(HAVE_GPU) && USE_MPI
+  if (getElementOnGpu()) {
+    particle = copyParticlesToCpuReadOnly("SLICE under MPI");
+    mpiSavedElementOnGpu = gpu_port_host_begin();
+    mpiHostCopy = 1;
+  }
+#endif
 
 #if defined(HAVE_GPU) && !USE_MPI
   if (getElementOnGpu()) {
@@ -563,6 +575,10 @@ void dump_slice_analysis(SLICE_POINT *slicePoint, long step, long pass, long n_p
     free(deviceSigmaSum);
   if (hostCopy)
     gpu_port_host_end(savedElementOnGpu);
+#endif
+#if defined(HAVE_GPU) && USE_MPI
+  if (mpiHostCopy)
+    gpu_port_host_end(mpiSavedElementOnGpu);
 #endif
 
   if (isMaster) {

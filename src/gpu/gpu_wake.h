@@ -10,6 +10,12 @@ extern "C" {
 void gpu_track_through_wake(long np, void *wakeData, double *PoInput,
                             void *run, long i_pass, void *charge);
 long gpu_wake_bunched_mode_action(long np, void *wakeData, void *charge);
+#if USE_MPI
+void gpu_track_through_wake_mpi(long np, void *wakeData, double *PoInput,
+                                void *run, long i_pass, void *charge);
+#endif
+long gpu_mpi_one_bunch_on_device(long elementType, long bunchedBeamMode, long nParticles,
+                                 double **part, long *idSlotsPerBunch);
 long gpu_wake_bunched_mode_supported(long np, void *wakeData, void *charge);
 /* The smallest and largest s (coordinate 4) of the beam on the device; CORGPIPE and CORGPLATES size their
  * wake tables from them */

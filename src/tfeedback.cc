@@ -34,6 +34,9 @@ void transverseFeedbackPickup(TFBPICKUP *tfbp, double **part0, int64_t np0, long
   long iBucket, nBuckets = 0;
 #ifdef HAVE_GPU
   long gpuTracking = 0;
+#  if USE_MPI
+  long gpuOneBunch = 0;
+#  endif
 #endif
 #if USE_MPI
   int64_t npTotal;
@@ -58,13 +61,29 @@ void transverseFeedbackPickup(TFBPICKUP *tfbp, double **part0, int64_t np0, long
     initializeTransverseFeedbackPickup(tfbp);
 
 #ifdef HAVE_GPU
+#  if USE_MPI
+  /* Every worker joins the bunch count, on the device or not.  With one bunch over all the workers,
+   * index_bunch_assignments() below then needs no collective calls of its own. */
+  if (isSlave && distributedBeam) {
+    long idSlots = tfbp->bunchedBeamMode ? idSlotsPerBunch : 0;
+    gpuTracking = gpu_mpi_one_bunch_on_device(T_TFBPICKUP, tfbp->bunchedBeamMode, np0, part0, &idSlots);
+    gpuOneBunch = idSlots == 0;
+  }
+  if (!gpuTracking && getElementOnGpu())
+    part0 = forceParticlesToCpu("TFBPICKUP bunch-count CPU fallback");
+#  else
   gpuTracking = getElementOnGpu();
+#  endif
   if (gpuTracking)
     nBuckets = 1;
   else
 #endif
   if (isSlave || !distributedBeam)
-    index_bunch_assignments(part0, np0, tfbp->bunchedBeamMode ? idSlotsPerBunch : 0, Po, &time0, &ibParticle, &ipBucket, &npBucket, &nBuckets, -1);
+    index_bunch_assignments(part0, np0,
+#if defined(HAVE_GPU) && USE_MPI
+                            gpuOneBunch ? 0 :
+#endif
+                            tfbp->bunchedBeamMode ? idSlotsPerBunch : 0, Po, &time0, &ibParticle, &ipBucket, &npBucket, &nBuckets, -1);
 
 #if USE_MPI
   MPI_Barrier(MPI_COMM_WORLD);
@@ -114,7 +133,11 @@ void transverseFeedbackPickup(TFBPICKUP *tfbp, double **part0, int64_t np0, long
         np = np0;
 #ifdef HAVE_GPU
         if (gpuTracking) {
+#  if USE_MPI
+          sum = gpu_tfeedback_pickup_sum(np0, tfbp->iPlane); /* averaged below, over all the ranks */
+#  else
           position = gpu_tfeedback_pickup_average(np0, tfbp->iPlane);
+#  endif
         } else
 #endif
         {
@@ -270,6 +293,9 @@ void transverseFeedbackDriver(TFBDRIVER *tfbd, double **part0, int64_t np0, LINE
   double qBunch;
 #ifdef HAVE_GPU
   long gpuTracking = 0;
+#  if USE_MPI
+  long gpuOneBunch = 0;
+#  endif
 #endif
   
 #if USE_MPI
@@ -291,13 +317,29 @@ void transverseFeedbackDriver(TFBDRIVER *tfbd, double **part0, int64_t np0, LINE
     return;
 
 #ifdef HAVE_GPU
+#  if USE_MPI
+  /* Every worker joins the bunch count, on the device or not.  With one bunch over all the workers,
+   * index_bunch_assignments() below then needs no collective calls of its own. */
+  if (isSlave && distributedBeam) {
+    long idSlots = tfbd->bunchedBeamMode ? idSlotsPerBunch : 0;
+    gpuTracking = gpu_mpi_one_bunch_on_device(T_TFBDRIVER, tfbd->bunchedBeamMode, np0, part0, &idSlots);
+    gpuOneBunch = idSlots == 0;
+  }
+  if (!gpuTracking && getElementOnGpu())
+    part0 = forceParticlesToCpu("TFBDRIVER bunch-count CPU fallback");
+#  else
   gpuTracking = getElementOnGpu();
+#  endif
   if (gpuTracking)
     nBuckets = 1;
   else
 #endif
   if (isSlave || !distributedBeam)
-    index_bunch_assignments(part0, np0, tfbd->bunchedBeamMode ? idSlotsPerBunch : 0, Po, &time0, &ibParticle, &ipBucket, &npBucket, &nBuckets, -1);
+    index_bunch_assignments(part0, np0,
+#if defined(HAVE_GPU) && USE_MPI
+                            gpuOneBunch ? 0 :
+#endif
+                            tfbd->bunchedBeamMode ? idSlotsPerBunch : 0, Po, &time0, &ibParticle, &ipBucket, &npBucket, &nBuckets, -1);
 
 #if USE_MPI
   MPI_Barrier(MPI_COMM_WORLD);

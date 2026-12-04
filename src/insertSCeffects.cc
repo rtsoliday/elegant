@@ -21,6 +21,27 @@
 #  include "gpu_space_charge.h"
 #endif
 
+#ifdef HAVE_GPU
+/* The device's own centroid and sigma sums (the single-bunch branches below) are this rank's alone, so
+ * with a distributed beam the CPU code runs instead: its bunch count, computeRmsCoordinate() and the
+ * other MPI calls over the workers, on a read-only copy of the particles (gpu-Pelegant, November 19,
+ * 2026).  The kick then stays on the device when it can (the in-loop branch of trackThroughSCMULT()). */
+#  if USE_MPI
+#    define SCMULT_DEVICE_SUMS (!distributedBeam)
+#  else
+#    define SCMULT_DEVICE_SUMS 1
+#  endif
+static double **scmultHostParticles(double **part0, long np0, long idSlotsPerBunch, const char *reason) {
+#  if USE_MPI && !defined(GPU_VERIFY)
+  if (distributedBeam && (gpu_scmult_can_skip_cpu(np0, idSlotsPerBunch) || getElementOnGpu()))
+    return copyParticlesToCpuReadOnly(reason);
+#  endif
+  if (gpu_scmult_can_skip_cpu(np0, idSlotsPerBunch) || getElementOnGpu())
+    return forceParticlesToCpu(reason);
+  return part0;
+}
+#endif
+
 typedef struct {
   double dmux, dmuy;
   double center[3];
@@ -161,6 +182,7 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
   double totalCharge;
 #ifdef HAVE_GPU
   long scmultOnGpu;
+  long scmultHostReadOnly = 0;
 #endif
 
 #ifdef DEBUG
@@ -169,7 +191,7 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
 #endif
 
 #ifdef HAVE_GPU
-  if ((isSlave || !distributedBeam) && charge && eptr && eptr->twiss &&
+  if (SCMULT_DEVICE_SUMS && (isSlave || !distributedBeam) && charge && eptr && eptr->twiss &&
       sc.bunchData && sc.nBunches == 1 &&
       gpu_scmult_single_bunch_supported(np0, charge->idSlotsPerBunch,
                                         sc.nonlinear, sc.sliceDuration,
@@ -229,6 +251,15 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
       return;
     }
   }
+#  if USE_MPI && !defined(GPU_VERIFY)
+  /* the CPU code makes the MPI calls; a read-only copy serves when the device will kick */
+  if (!SCMULT_DEVICE_SUMS && getElementOnGpu() && charge &&
+      (gpu_scmult_linear_supported(np0, 1, sc.nonlinear, sc.sliceDuration, sc.horizontal, sc.vertical) ||
+       gpu_scmult_nonlinear_supported(np0, 1, sc.nonlinear, sc.sliceDuration, sc.horizontal, sc.vertical))) {
+    part0 = copyParticlesToCpuReadOnly("trackThroughSCMULT sums under MPI");
+    scmultHostReadOnly = 1;
+  } else
+#  endif
   if (getElementOnGpu())
     part0 = forceParticlesToCpu("trackThroughSCMULT fallback");
 #endif
@@ -368,6 +399,13 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
 		scmultOnGpu = 1;
 	      }
 	      if (!scmultOnGpu) {
+		if (scmultHostReadOnly) {
+		  /* the CPU kicks after all: the host copy becomes the beam */
+		  part0 = forceParticlesToCpu("trackThroughSCMULT CPU kick under MPI");
+		  if (nBuckets == 1)
+		    part = part0;
+		  scmultHostReadOnly = 0;
+		}
 #endif
 		if (sc.sliceDuration<=0) {
 		  /* compute kicks using unsliced method */
@@ -625,7 +663,7 @@ void initializeSCMULT(ELEMENT_LIST *eptr, double **part0, int64_t np0, double Po
 #endif
 
 #ifdef HAVE_GPU
-  if ((isSlave || !distributedBeam) &&
+  if (SCMULT_DEVICE_SUMS && (isSlave || !distributedBeam) &&
       (sc.nBunches == 0 || sc.nBunches == 1) &&
       gpu_scmult_can_initialize_on_gpu(np0)) {
     long gpuBuckets = 0;
@@ -648,8 +686,8 @@ void initializeSCMULT(ELEMENT_LIST *eptr, double **part0, int64_t np0, double Po
       }
     }
   }
-  if (gpu_scmult_can_skip_cpu(np0, idSlotsPerBunch) || getElementOnGpu())
-    part0 = forceParticlesToCpu("initializeSCMULT fallback");
+  /* the CPU code below only reads the particles */
+  part0 = scmultHostParticles(part0, np0, idSlotsPerBunch, "initializeSCMULT fallback");
 #endif
 
   if (isSlave || !distributedBeam) {
@@ -766,7 +804,7 @@ void accumulateSCMULT(double **part0, int64_t np0, double Po, ELEMENT_LIST *eptr
 #endif
 
 #ifdef HAVE_GPU
-  if ((isSlave || !distributedBeam) && sc.nBunches == 1 && sc.bunchData &&
+  if (SCMULT_DEVICE_SUMS && (isSlave || !distributedBeam) && sc.nBunches == 1 && sc.bunchData &&
       eptr && eptr->twiss && eptr->pred && eptr->pred->twiss &&
       gpu_scmult_can_skip_cpu(np0, idSlotsPerBunch)) {
     temp = sc.bunchData[0].sigma[0] + sc.bunchData[0].sigma[1];
@@ -785,8 +823,7 @@ void accumulateSCMULT(double **part0, int64_t np0, double Po, ELEMENT_LIST *eptr
       return;
     }
   }
-  if (gpu_scmult_can_skip_cpu(np0, idSlotsPerBunch) || getElementOnGpu())
-    part0 = forceParticlesToCpu("accumulateSCMULT fallback");
+  part0 = scmultHostParticles(part0, np0, idSlotsPerBunch, "accumulateSCMULT fallback");
 #endif
 
   if (isSlave || !distributedBeam) {

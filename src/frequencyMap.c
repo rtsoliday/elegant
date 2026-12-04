@@ -16,7 +16,7 @@
 #include "mdb.h"
 #include "track.h"
 #include "frequencyMap.h"
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
 #  include "gpu_base.h"
 #  include "gpu_tune.h"
 #endif
@@ -60,7 +60,7 @@ static SDDS_DEFINITION parameter_definition[N_PARAMETERS] = {
 
 static SDDS_DATASET SDDS_fmap;
 
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
 static long doFrequencyMapBatched(RUN *run, VARY *control,
                                   double *referenceCoord,
                                   LINE_LIST *beamline, long turns) {
@@ -82,6 +82,16 @@ static long doFrequencyMapBatched(RUN *run, VARY *control,
       !gpu_batched_tune_tracking_enabled(points) ||
       !gpu_batched_frequency_map_beamline_supported(beamline))
     return 0;
+#if USE_MPI
+  /* Each rank batches the points doFrequencyMap()'s loop gives it, the master included; the threshold
+   * above takes the whole map, as in serial, so every rank takes the batch for a map gpu-elegant
+   * batches.  distributedBeam is 0 unless a beam command set it. */
+  if (distributedBeam)
+    return 0;
+  points = points / n_processors + (myid < points % n_processors ? 1 : 0);
+  if (!points)
+    return 1;
+#endif
   gpu_batched_tune_tracking_report("frequency map", points, turns, 1);
   cpuTracking = gpu_batched_frequency_map_cpu_tracking_required(beamline);
   startingCoord = (double **)czarray_2d(
@@ -123,7 +133,11 @@ static long doFrequencyMapBatched(RUN *run, VARY *control,
   ip = 0;
   for (idelta = 0; idelta < ndelta; idelta++) {
     for (ix = 0; ix < nx; ix++) {
-      for (iy = 0; iy < ny; iy++, ip++) {
+      for (iy = 0; iy < ny; iy++) {
+#if USE_MPI
+        if (myid != (idelta * nx * ny + ix * ny + iy) % n_processors)
+          continue;
+#endif
         memcpy(startingCoord[ip], referenceCoord,
                6 * sizeof(**startingCoord));
         gridX[ip] = xAmplitude[ip] = quadratic_spacing ?
@@ -133,6 +147,7 @@ static long doFrequencyMapBatched(RUN *run, VARY *control,
           ymin + (ymax - ymin) * sqrt((iy + 1.) / ny) :
           ymin + iy * dy;
         gridDelta[ip] = deltaOffset[ip] = delta_min + idelta * ddelta;
+        ip++;
       }
     }
   }
@@ -451,7 +466,7 @@ long doFrequencyMap(
     turns = control->n_passes;
   else
     turns = control->n_passes / 2;
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
   if (doFrequencyMapBatched(run, control, referenceCoord, beamline, turns))
     goto frequencyMapTrackingDone;
 #endif
@@ -580,7 +595,7 @@ long doFrequencyMap(
     }
   }
 
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
 frequencyMapTrackingDone:
 #endif
 #if USE_MPI

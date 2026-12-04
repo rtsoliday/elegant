@@ -52,7 +52,8 @@ reference-sensitive output used to keep these bends on the CPU for that reason. 
 removed on November 5, 2026, after a biased CUDA function in these drifts was replaced; see "GPU
 correctness items" below. These bends now run on the GPU in default mode, and they match the CPU
 to rounding size instead of exactly. `ELEGANT_GPU_ENABLE_CSBEND_DRIFT=0` keeps them on the CPU.
-Distributed MPI runs keep them on the CPU unless that setting is explicit.
+gpu-Pelegant kept them on the CPU unless that setting was explicit until November 18, 2026; they are on
+there too now (see "gpu-Pelegant: `CSBEND` on by default" below).
 
 `ELEGANT_GPU_RFCA_REFERENCE_MATH=0` and
 `ELEGANT_GPU_LSC_REFERENCE_VARIANCE=0` opt out of the corresponding reference
@@ -1903,7 +1904,9 @@ The next call compares the column with that copy bit for bit on the device, and 
 central momentum are the same, it returns: the same numbers in the same order would give the same sum and the same
 "no change". A call that changes the beam drops the copy, so the call after it adds the beam up again.
 `ELEGANT_GPU_MATCH_ENERGY_SNAPSHOT=0` turns this off. In the first (fiducial) step of the 200,000-particle LCLS-II
-deck, 2,591 of 3,180 sums are skipped.
+deck, 2,591 of 3,180 sums are skipped. gpu-Pelegant does the same with each rank's own sum since December 3, 2026: a
+rank whose momenta are bit for bit those of its last sum takes that sum and its error term again, and still makes the
+`MPI_Allreduce` and `KahanParallel()` calls (see "gpu-Pelegant: one worker's overhead" below).
 
 ### Host threads that sleep
 
@@ -3766,7 +3769,8 @@ stays there. The estimate uses the lattice and the particle count, never a clock
   from the second.
 - `ELEGANT_GPU_SHORT_GPU_ISLAND_BY_COST=0` goes back to the count alone.
   `ELEGANT_GPU_AVOID_SHORT_GPU_ISLANDS=0` still sends every run to the device.
-- gpu-Pelegant keeps the count alone: the timings are the serial build's.
+- gpu-Pelegant uses the estimate too since December 3, 2026, with each rank's own particle count (it had kept
+  the count alone; see "gpu-Pelegant: one worker's overhead" below).
 - `ELEGANT_GPU_VERBOSE=1` prints how many runs went by cost (`sentToDeviceByCost`).
 
 The rule covers what it covered: runs that start with a matrix element, a magnet, `TAPERAPC`, `TAPERAPR`
@@ -4934,3 +4938,971 @@ setup, so no deck reaches this now; the fallback is in the working copy too and 
   not flagged with `CSBEND` on the CPU.
 - All builds (elegant, Pelegant, gpu-elegant, gpu-Pelegant) compile without warnings. The verify build and
   gpu-Pelegant runs weren't repeated for the commit.
+
+## gpu-Pelegant again: acceptance rows after a read-only sync (November 17, 2026)
+
+gpu-Pelegant was rerun on challenger (one RTX PRO 4000 Blackwell, `mpiexec -np 4`, `--jobs 2`) from elegant
+`5643c5b` plus the working copy and SDDS `1ad6c6f`, against a CPU Pelegant built with the same `-Og` flags
+(`bin/Linux-x86_64-mpi-og`). For the first time it also ran the GPU feature set under MPI. Correctness only; one
+GPU shared by four ranks says nothing about speed.
+
+Under MPI most newer device paths stay off with a distributed beam: the `gpuPortTypes` ports, `BEAMBEAM`, `MODRF`,
+`RFTMEZ0`, `TWLA`, `MAPSOLENOID`, `LGBEND`, `BGGEXP`, `CWIGGLER`, `FTABLE`, `BMXYZ`, `LSRMDLTR`, the RF-mode family,
+`TFEEDBACK`, `HISTOGRAM`, `SREFFECTS`, `ILMATRIX`, `POLYSERIES`, `RFDF` and the batched tune and search programs
+(`gpu_stub.c`, the `#if USE_MPI` block in `gpuBaseInit()`). Wakes, CSR, `SCMULT`, the `CSBEND` drift and `RFCA`
+change-p0 paths run on the device only when their switch is set. Those elements run elegant's CPU code in
+gpu-Pelegant, so these runs test the device paths that remain and the hand-offs between them and the CPU.
+
+**Acceptance rows.** With a distributed beam the beam sums never go to the device, so each one copies the
+coordinates back with a read-only sync (`accumulate_beam_sums()`), which leaves the coordinates current on both sides
+and doesn't copy the `accepted` rows. A CPU element after it then skipped the full sync in `setElementGpuData()`, since
+the host was already current, and `gpuMarkHostWillChange()` declared the host's `accepted` rows current although an
+aperture on the device had partitioned them since. The CPU element's losses then moved stale rows. In
+`bmxyz-maxamp-losses-accepted` (`MAXAMP` on the device, then `BMXYZ`, which gpu-Pelegant keeps on the CPU) `run.acc`
+listed the wrong particles in 14 of its 90 rows. `gpuMarkHostWillChange()` now copies the `accepted` rows back first
+when the device holds the only current copy, and says so in verbose output. Serial gpu-elegant never takes the new
+copy: it didn't run in the 628 feature cases or the 37 elegantTestSet decks with acceptance output, in default and
+forced modes, so serial results can't change.
+
+**Results** (`/local/GPU-Testing/results/2026-11-17_pelegant`, report `history/2026-11-17_pelegant/REPORT.md` in
+GPU-Testing). The 340-test and forced runs used gpu-Pelegant from before the fix. The fix changes only the `accepted`
+rows. The 21 tests that write acceptance output and the whole feature set were rerun with it.
+
+- 340 Pelegant tests, default mode: 334 finish on both, 332 identical, `expandHamiltonian6` within rounding and
+  `geneticOpt1` not repeatable, as on November 9. The six that fail on both are `backwardThenForward1`, the four
+  scattering tests (the CPU's unfreed `MPI_Win`) and `touschek5`, whose deck writes `distribution_cutoff[0] = 5*5`,
+  which SDDS `6fb1066` no longer accepts.
+- Forced mode (`gpu-forced-64.env`), the 307 tests without searches, before the fix: 301 finish on both. 295 are
+  identical; `expandHamiltonian6`, `mult4` and `radDamping7` are within rounding. `ERL2` (`ISR`; fitted
+  `alphaxBeam`/`betaxBeam`, relative 3.5e-11) and `radDamping6` (`Ss`, relative 1.5e-12) are flagged as amplified
+  rounding, the same cases as November 9 with smaller differences, and `geneticOpt1` doesn't repeat.
+  `latticeErrors6`, `touschek1`, `touschek3`, `touschek4a` and `SPX-Pulsed` didn't finish within an hour while other
+  runs shared the GPU. They were rerun one at a time with `-np 2` and nothing else on the GPU, against 2-rank CPU
+  Pelegant references, since the Touschek decks depend on the rank count. All five finished, in 131 s to 1,421 s.
+  - `SPX-Pulsed` and `touschek4a` are identical.
+  - `touschek1` and `touschek3` lose the same particles at the same place and pass. 13 of 695 arrive there up to
+    2e-7 m apart after many turns, which is amplified rounding.
+  - In `latticeErrors6` the closed orbit differs by up to 4e-12 m, against the deck's `closed_orbit_accuracy` of
+    1e-9, and the moments follow. Serial gpu-elegant forced gives the same files byte for byte, so this is the
+    device kernels on a single particle, not MPI.
+- Feature set under MPI, with the fix: 603 cases finish on both. 550 are identical, 48 within the envelope, and 5 flagged
+  at rounding size: `magnet-ccbend-centroids` (`Cdelta`, 1 to 2 ulp), `magnet-csbend-kick-limit` (`yp` in two rows,
+  1 ulp), `magnet-csbend-misalignment` (`Cx` in one row, 1 ulp), and the two frequency map cases, which come from the
+  known inexact `MULT` with length; gpu-Pelegant has no tune program to check it on the CPU. The three magnet cases
+  are within rounding in the serial comparison too (November 16). Under MPI their differences are below what the
+  comparison can measure, which it flags. A `-O3` CPU Pelegant gives the `-Og` one's outputs byte for byte except
+  the timing and memory parameters, so the build flags don't cause them (`magnet3-cpu-o3`). Before the fix
+  `bmxyz-maxamp-losses-accepted` was flagged too. 23 cases fail on both. 7 read ASCII SDDS files, which `SDDS_MPI` can't
+  read, and 10 use the median fiducial mode, which Pelegant refuses. The other 6 are CPU Pelegant bugs, logged in Part 3 of
+  `elegant-CPU-bugs-and-fixes.md`. `search-aperture-three-line` and `search-aperture-eleven-line`
+  time out at 900 s on the GPU in required mode (0.5 s and 1.7 s on the CPU). Without the batched search, four
+  ranks track single particles on one shared GPU. With an hour, the three-line case finished in 1,519 s, identical
+  to CPU Pelegant. The eleven-line case, alone with `-np 2`, finished in 1,398 s, also identical.
+- The 21 Pelegant tests with acceptance output, fixed binary: all 21 identical to CPU Pelegant in default mode and
+  in forced mode. In the verbose runs (forced, and the feature set under MPI) only `bmxyz-maxamp-losses-accepted`
+  takes the new copy, once on each worker.
+
+**Committed on its own.** Only the fix and this section went into the commit, on top of `5643c5b`. The working copy's
+deferred CPU fixes and the removal of the temporary rules stayed out, so the runs above were repeated on the commit's
+tree (`/local/GPU-Testing/results/2026-11-17_pelegant-commit`). Every binary came from rhel8-shell, from exports of
+`5643c5b` and of the commit's tree, against SDDS `1ad6c6f`, with `CUDA_ARCH=sm_120`.
+
+- CPU elegant and Pelegant don't compile `gpu_stub.c`. Built from `5643c5b` and from the commit, they disassemble to
+  the same code. The commit's elegant gives the November 16 commit's outputs in all 658 elegantTestSet decks that
+  run. `twoPlaneSteeringWithQuads` and `twoPlaneSteeringWithQuadOffsets` stop at input on both builds: their decks
+  set `auto_limit_SVs[0] = 4*0`, four values for a size-2 array, which SDDS `6fb1066` rejects.
+- Serial gpu-elegant from `5643c5b` and from the commit give the same outputs in the 422 forced routine tests that
+  run, the 627 feature cases that run and the 37 acceptance decks in default mode, and the new copy never runs.
+- gpu-Pelegant from the commit against `-Og` CPU Pelegant from the commit, `-np 4`. The 340 tests in default mode give
+  the results listed above (332 identical, `expandHamiltonian6` within rounding, `geneticOpt1` not repeatable, the same
+  six failing on both). The 21 acceptance tests are identical in forced mode. In the feature set under MPI (625 cases,
+  without the two aperture searches and `ftable-cpu-options`), 603 finish on both: 523 identical, 46 within the
+  envelope and 34 flagged, the same 22 failing on both. With `CSBEND` kept on the CPU
+  (`ELEGANT_GPU_ENABLE_CSBEND_DRIFT=0`), 28 of the 34 are identical and 3 within the envelope, so they come from the
+  `CSBEND` drift formula (part 4 of the CPU fixes), which the device uses and the committed CPU code doesn't yet.
+  The other three, `magnet-ccbend-centroids` and the two frequency map cases with a `MULT` of nonzero length, are
+  flagged with the working copy too (above).
+- gpu-Pelegant from `5643c5b` gives the same outputs as the commit's in 599 of those 603 cases, so all 34 flags come
+  from `5643c5b`. `bmxyz-maxamp-losses-accepted` writes a wrong `run.acc` with `5643c5b` and CPU Pelegant's with the
+  commit. Three `IBSCATTER` cases differ by rounding, but they don't repeat from run to run with either binary, or with
+  CPU Pelegant. The new copy runs only in `bmxyz-maxamp-losses-accepted`, once on each of its three workers.
+
+## gpu-Pelegant: `CSBEND` on by default (November 18, 2026)
+
+gpu-Pelegant kept `CSBEND` on the CPU unless `ELEGANT_GPU_ENABLE_CSBEND_DRIFT` was set (the `#if USE_MPI` block in
+`gpuBaseInit()`), because the November 10 validation covered only the serial build. Unlike the wake, CSR, `SCMULT`
+and `RFCA` paths in that block, `CSBEND` has no `distributedBeam` guard. Its CPU routine, `track_through_csbend()`,
+makes no MPI calls; those are all in `CSRCSBEND` and `CSRDRIFT`. The device path refuses photon output, reference
+and FSE correction and distribution-based radiation, and under MPI the photon output is off anyway
+(`setUpCsbendPhotonOutputFile()`). So the switch now defaults to on in gpu-Pelegant, as
+in elegant. That is the only code change.
+
+Checks on challenger (one RTX PRO 4000 Blackwell), `mpiexec -np 4`, against CPU Pelegant built from the same working
+copy with `-Og` (`/local/GPU-Testing/results/2026-11-18_pelegant-csbend`). The working copy has the `CSBEND` drift
+formula (part 4 of the deferred CPU fixes). Against the committed CPU code, the `CSBEND` decks differ by rounding,
+as committed serial gpu-elegant does (see "Committed without the CPU fixes").
+
+- **`GPU_VERIFY` build,** the 261-test forced routine list with `ELEGANT_GPU_VERIFY=1` and
+  `ELEGANT_GPU_AVOID_SHORT_GPU_ISLANDS=0`: all pass, with no difference above 1e-12 in 4,502,128 element checks,
+  90,997 of them at a `CSBEND` in 31 tests. The outputs are identical to CPU Pelegant's.
+- **The forced routine list:** 249 identical, 4 within the envelope (`csbend1`, `scatter3`, `expandHamiltonian6`,
+  `mult4`) and 8 flagged: `ERL2` as before, and `branch4`, `scRing1` to `3`, `twoCavityMoments1`, `uKickMap4` and
+  `uKickMap5`. These are the decks serial gpu-elegant flags against elegant (November 16). Each had its `CSBEND`s
+  checked by the verify build, from 3 checks in `csbend1` to 24,576 in each `scRing` deck, so their output
+  differences are rounding grown over many passes. The largest is `Ss` in `scRing1`, 5e-12 after 1,024 passes.
+  The rebuilt binary without the switch gives the same outputs as the old one with it, in all 261 tests.
+- **The 340 Pelegant tests in default mode:** the November 17 results unchanged. 334 finish on both, 332 identical to
+  CPU Pelegant, `expandHamiltonian6` within rounding, `geneticOpt1` not repeatable, and the same six fail on both. With
+  four ranks, each rank's share of the beam in these decks is below the magnet threshold, so the change shows only
+  when that threshold is lowered.
+- **The feature set under MPI** sets the switch itself (`suite.json`), so its results don't change.
+- **The five slow tests,** forced, one at a time with `-np 2` against 2-rank CPU references: all finish.
+  `SPX-Pulsed`, `latticeErrors6`, `touschek1` and `touschek3` give the same outputs as with `CSBEND` on the CPU
+  (November 17). The last three still differ from CPU Pelegant by the amplified rounding reported then.
+  `touschek4a`, identical before, now loses the same 66,577 particles on the same passes on all 54 pages of
+  `run.los`, at coordinates up to 4.6e-11 m apart (`s` up to 3.6e-9 m). Its two `CSBEND`s have edge angles, `K2` and
+  `K3`. The verify build ran the deck with no difference in 216,570 `CSBEND` checks and gave CPU Pelegant's
+  outputs. So the differences are rounding grown over the turns, the kind `touschek1` and `touschek3` already show.
+  Forced mode puts 64-particle beams on the device, so `CSBEND` there costs time on this host: `touschek1` and
+  `touschek3` took 2,490 s instead of 1,420 s, and `latticeErrors6` 906 s instead of 731 s. Default mode keeps
+  beams that small on the CPU.
+
+## gpu-Pelegant: per-particle elements on by default (November 18, 2026)
+
+Action item 9. gpu-Pelegant kept these elements on the CPU in the `#if USE_MPI` block of `gpuBaseInit()`, and for
+`BMXYZ` and the Lorentz elements (`BMAPXY`, `NIBEND`, `NISEPT`) also with an `#if USE_MPI` return in
+`gpuBmxyzElementSupported()` and `gpuLorentzElementSupported()`. The question for each was whether its CPU routine
+makes collective MPI calls, which every rank must make, or draws random numbers, which the device must draw as the
+rank's CPU would.
+
+- **On now, as in elegant:** `POLYSERIES`, `RFDF`, `BGGEXP` (and its symplectic kernel), `CWIGGLER`, `FTABLE`,
+  `BMXYZ`, `BMAPXY`, `NIBEND`, `NISEPT` and `LGBEND`. Their CPU routines make no collective calls. `lorentz.c` has
+  none at all; its per-rank loss file is commented out. `LGBEND`'s centroid output makes workers-only sums in
+  `lgbendWriteCentroidOutput()`, which the device path calls too. `RFDF`'s phase reference and noise come from
+  `prepare_rf_deflector()` on the host in both paths. The collective calls in `track_rf.c` are in `set_up_rftm110()`
+  and `set_up_mrfdf()`, which belong to port types (item 11). Random numbers (the `ISR` of `LGBEND` and `CWIGGLER`)
+  come from each rank's own `random_2` state, which the device follows as in serial. The code change removes the
+  forced-off lines and the two `#if USE_MPI` returns.
+- **Still off:** `motion()` (`RFTMEZ0`, `TWLA`, `MAPSOLENOID`, `TMCF`, `CEPL`, `TWPL`, `TWMTA`, `LSRMDLTR`) sums the
+  particle count, mean delta and mean time across ranks (`motion.cc`), and `MODRF` sums the particle count and mean
+  time (`mod_rfca.c`). Their device paths don't make those calls, so they need porting first.
+
+Checks on challenger (one RTX PRO 4000 Blackwell), `mpiexec -np 4` unless stated, against CPU Pelegant built from
+the same working copy with `-Og` (`/local/GPU-Testing/results/2026-11-18_pelegant-item9`):
+
+- **`GPU_VERIFY` build** (`ELEGANT_GPU_VERIFY=1`, `ELEGANT_GPU_AVOID_SHORT_GPU_ISLANDS=0`), forced routine list:
+  260 of 261 pass with 4,503,433 element checks, and their outputs are identical to CPU Pelegant's. `ftable2` stops at
+  its first `FTABLE`, 4.6e-5 relative. That is the ill-conditioned weak-field kick described in "Rounding-only
+  ports": serial gpu-elegant's verify build stops there too, at 6.3e-5. With `ELEGANT_GPU_COMPARE_REL=1e-4
+  ELEGANT_GPU_COMPARE_ABS=1e-4` it runs to the end.
+- **The same build on the 62 feature cases with these elements:** 60 pass. `ftable-misaligned` and
+  `ftable-quad-kicks` pass with the tolerance the serial verify build needs for them (`ELEGANT_GPU_COMPARE_REL=1e-6
+  ELEGANT_GPU_COMPARE_ABS=1e-8`; largest 2.6e-9 relative). The outputs are identical to CPU Pelegant's.
+- **Element checks under MPI** across these runs, the nine routine tests with `BMXYZ`, `BMAPXY` or `NIBEND`, and the
+  1,000-particle `NIBEND`, `NISEPT` and `BMAPXY` timing decks (`cases/timing-features`, run directly with
+  `ELEGANT_GPU_MODE=required ELEGANT_GPU_VERBOSE=1`): `BMXYZ` 42, Lorentz 360, `POLYSERIES` 14, all exact; `LGBEND`
+  268 (largest 7.1e-15), `CWIGGLER` 384 (1.0e-17), `RFDF` 603 (1.8e-15), `BGGEXP` 24 (6.9e-18), `FTABLE` 10 as above.
+  The `ISR` cases (`magnet-lgbend-isr`, `magnet-lgbend-isr-segments`, `magnet-cwiggler-isr`) are among them. The
+  routine list's `bmapxy` and `nibend7` decks reach no Lorentz check in serial either.
+- **Some feature cases reach no check for their element in serial or MPI alike:** the `LGBEND` loss and aperture
+  cases, the opt-out and CPU-option cases, and `magnet-polyseries-few-particles` (32 particles). Serial checks
+  `MRFDF` and `SHRFDF`, which were port types still off under MPI (item 11, on since November 19), and the `POLYSERIES` in
+  `search-tune-footprint-device-history`, whose batched tune program is off under MPI (item 12).
+- **The forced routine list:** 244 identical to CPU Pelegant, 8 within the envelope (`bggexp1` to `3` and `rfdf3`
+  new, by rounding), and 9 flagged: the eight of "`CSBEND` on by default" and `ftable2`, whose x and y differ by up
+  to 4.7e-10 m, as serial gpu-elegant's forced run does against elegant (4.6e-10 m, November 15). The nine routine
+  tests with `BMXYZ`, `BMAPXY` or `NIBEND` are identical to CPU Pelegant with those elements on.
+- **The feature set under MPI** (610 cases): 527 identical, 77 within the envelope, 6 flagged: the five of the
+  November 17 reference and `ftable-quad-kicks`, a known `FTABLE` flag in serial (5.6e-14 m here). A second run
+  with `BMXYZ` and the Lorentz elements on gave the same outputs in all 610.
+- **`SPX-Pulsed`,** the one slow test with these elements (four `RFDF`s, on the device for all 1,000 passes), with
+  `-np 2`: identical to CPU Pelegant.
+- **The 340 Pelegant tests in default mode:** the same 334 finish and the same six fail as before. 330 are identical
+  to CPU Pelegant, `expandHamiltonian6` and now `rfdf3` within rounding, `geneticOpt1` not repeatable, and `ftable2`
+  flagged with the same 4.7e-10 m as in forced mode: its 10,000 particles put the `FTABLE` on the device in default
+  mode too, and serial gpu-elegant flags it in default mode as well (November 15). Against the item-8 run only
+  `rfdf3` and `ftable2` moved.
+
+## gpu-Pelegant: elements with beam-wide quantities on by default (November 19, 2026)
+
+Action item 10. gpu-Pelegant kept `BEAMBEAM`, `SREFFECTS`, `ILMATRIX`, `HISTOGRAM`, `RFMODE`, `FRFMODE`, `TRFMODE`,
+`FTRFMODE`, `TFBPICKUP` and `TFBDRIVER` on the CPU, in the `#if USE_MPI` block of `gpuBaseInit()` and with
+`#if USE_MPI` returns in their `*ElementSupported()` functions. All are now on, as in elegant.
+
+- **`BEAMBEAM`, `SREFFECTS`, `ILMATRIX`:** their CPU routines make no collective calls. `SREFFECTS`'s random numbers
+  come from each rank's own `random_2`, which the device follows as in serial. Only the gates were removed.
+- **`HISTOGRAM`:** CPU Pelegant bins every rank's particles with the minimum and maximum over all ranks
+  (`find_global_min_max()` per coordinate, then the `MPI_Allreduce` of the bins). The device path binned with its own
+  rank's range. Under MPI `dump_particle_histogram()` (`sdds_support.c`) now takes the device's local ranges as
+  before, and bins each coordinate on the device inside the CPU's loop, after `find_global_min_max()`, with the same
+  edges the CPU uses. Serial is unchanged.
+- **`RFMODE`, `FRFMODE`, `TRFMODE`, `FTRFMODE`:** the mean arrival time is a sum over the ranks divided by the total
+  count, but `gpu_rfmode_time_mean()` returned the rank's mean. Under MPI the four files call the new
+  `gpu_rfmode_time_sum()`, which returns the rank's sum, added on the host in particle order. Serial still calls the
+  mean, now that sum divided by the count (the same bits).
+- **`TFBPICKUP`:** likewise the pickup average is a sum over the ranks; under MPI `tfeedback.cc` calls the new
+  `gpu_tfeedback_pickup_sum()`.
+- **The bunch count.** A device rank skips `index_bunch_assignments()`, which under MPI makes collective calls: with
+  bunch IDs, two `MPI_Allreduce` calls over the workers for the bunch range, and in every case an `MPI_Barrier` over
+  the workers at its end. The ranks of one run need not agree on the device: a rank that has lost its particles, or
+  holds fewer than the threshold, stays on the CPU. So every worker now calls `gpu_mpi_one_bunch_on_device()` first,
+  on the device or not. With bunch IDs it makes the two range calls, with its range from the device or the host; with
+  one bunch over all ranks it sets the ID slots to 0, so the ranks that do call `index_bunch_assignments()` get the
+  same one-bunch assignment without the range calls; and a rank that will skip the function makes its closing barrier.
+  With several bunches every rank takes the CPU path, as before. The serial device paths still use
+  `gpu_rfmode_single_bunch_supported()`. The changes in the five CPU files are all inside `#ifdef HAVE_GPU` and
+  `#if USE_MPI`, so CPU Pelegant and serial elegant compile as before.
+- **Found with the new feature case `mpi-rank-loses-all-bunched`:** the first build left the closing barrier out. Runs
+  where every rank used the device passed (none made it), but with `-np 4` the emptied rank waited in the barrier and
+  the run hung at the first `RFMODE`, `TRFMODE` or `TFBPICKUP` (traced with temporary prints, since removed). With
+  the barrier the case finishes at `-np 3`, `4` and `5` and matches CPU Pelegant within rounding.
+
+Checks on challenger (one RTX PRO 4000 Blackwell), `mpiexec -np 4`, against CPU Pelegant built from the same working
+copy with `-Og` (`/local/GPU-Testing/results/2026-11-19_pelegant-item10`):
+
+- **`GPU_VERIFY` build**, forced, `ELEGANT_GPU_AVOID_SHORT_GPU_ISLANDS=0` and `ELEGANT_GPU_MIN_RFMODE_PARTICLES=64`
+  (the forced settings keep 8,192), on the 45 test-set decks with these elements (`touschek1` reaches the 1,800 s
+  limit under verify, see below), `frfmode1` and `frfmode2`, and the 29 feature cases with them: all pass, no
+  verify failure, 13.9 million checks. Of these, `SREFFECTS` 1,191,660, `RFMODE`/`FRFMODE` histograms and kicks
+  246,187 each, time sums 246,233, `ILMATRIX` 229,686, `HISTOGRAM` bins 42,087 and ranges 6,397, `TFBPICKUP` sums
+  20,920, `TFBDRIVER` kicks 12,460, `BEAMBEAM` 93, `TRFMODE`/`FTRFMODE` histograms and kicks 46 each.
+- **Outputs of those runs:** identical to CPU Pelegant except the decks with a device pickup sum: `feedback2`,
+  `feedback4` and `feedback5` flagged, and four feature cases within rounding. Serial gpu-elegant flags the same three
+  decks against elegant (`results/2026-11-16_gpu-commit`), at the same size: the device sums the pickup coordinate in
+  a tree, not in particle order, and the feedback loop carries the difference on. The `TFBPICKUP` check allows that
+  (1e-9 relative, or 1e-12 of the sum of magnitudes).
+- **Decks that stay on the CPU by design:** most `RFMODE` decks in the test set have a record file, generator
+  feedback or waveforms (`rfmode5` to `7`, `rfModeGen1` to `5`, `beamDumpWithRf1`, `zlongitRes*`, `ztransRes*`),
+  which the serial device path refuses too, and `collectiveRing1`, `feedback3` and `feedback6` have several bunches.
+  They pass and match CPU Pelegant; their `ILMATRIX`, `SREFFECTS` and `HISTOGRAM` run on the device.
+- **The forced routine list** (261): 241 identical to CPU Pelegant, 9 within the envelope (item 9's eight and
+  `beamBeam1`), and 11 flagged: item 9's nine and `feedback4` (1.2e-9 relative; serial 1.9e-9) and `feedback5`
+  (3.5e-8; serial 1.1e-7). Against the item 9 GPU reference only those three moved.
+- **The feature set under MPI** (629 cases, 611 run): 516 identical to CPU Pelegant (a new `-Og` reference,
+  `feature-cpu-og-629`, since the new case changes the suite), 89 within the envelope, and the 6 flagged cases of
+  item 9. The 12 that moved into the envelope are the 7 `beambeam-*` cases, `ilmatrix-device-math` (device
+  arithmetic by request), 3 `tfeedback-*` cases and `mpi-rank-loses-all-bunched`; serial gpu-elegant puts the same
+  cases there against elegant. `beambeam-ring` and the `ilmatrix-*` cases left the suite's MPI exemptions and now
+  have to show CUDA activity (26 exempt cases remain).
+- **The 340 Pelegant tests in default mode:** the same 334 finish and the same six fail. 326 are identical to CPU
+  Pelegant; `beamBeam1`, `expandHamiltonian6` and `rfdf3` within rounding; `feedback2`, `feedback4` and `feedback5`
+  flagged as above; `ftable2` and `geneticOpt1` as before. `touschek1` is identical to CPU Pelegant here.
+- **The verify build on the whole forced routine list** (261): 260 pass with 5,038,705 element checks (item 9:
+  4,503,433), `ftable2` stopping at its first `FTABLE` as before. Outputs identical to CPU Pelegant except `feedback4`
+  and `feedback5` (the pickup sum). The forced settings keep `RFMODE` at 8,192 particles, so the cavity checks above
+  come from the runs with `ELEGANT_GPU_MIN_RFMODE_PARTICLES=64`.
+- **Slow tests with these elements, `-np 2`, forced:** `SPX-Pulsed` and `latticeErrors6` (`SREFFECTS`) are identical
+  to the item 8 GPU reference; `latticeErrors6` differs from CPU Pelegant by the same amplified rounding as before.
+  `touschek1` and `touschek3` keep their recorded `RFMODE`s on the CPU, so they weren't rerun. Under the verify
+  build `touschek1` reached the 1,800 s limit while still writing output; in default mode it is identical to CPU
+  Pelegant.
+
+## gpu-Pelegant: wakes, RF and helpers on by default (November 19, 2026)
+
+Action items 8 and 9 (all but CSR). With a distributed beam about twenty eligibility functions refused the device
+outright, because the CPU code they replace makes collective calls. Each device path below now makes its CPU
+routine's calls, in the same order and on the same communicator, so that a rank on the CPU (the master, an emptied
+worker, one below a threshold) pairs with the ranks on the device. Where the CPU takes a global quantity (a time
+range, a histogram, a mean), the device rank takes it with the CPU's own code on a read-only copy of its particles,
+and the device does the per-particle work. Every CPU-file change is inside `#ifdef HAVE_GPU`, and the MPI ones inside
+`#if USE_MPI`, so CPU Pelegant and serial elegant compile as before; serial gpu-elegant is unchanged.
+
+- **`RFCA`** (`NoOp`, `ThinKick`, `RfOnlyMatrix`, `RfOnlyKick`, `RemoveInvalidOnly`, change-p0):
+  `gpu_trackRfCavityWithWakes()` makes the particle-count `MPI_Allreduce`, and `gpu_findFiducialTime()` calls the
+  CPU's `findFiducialTime()` on a host copy. In replicated tracking (trajectory correction splits the response
+  columns over the ranks, the master on the CPU) change-p0 stays on the CPU (`gpuRfcaChangeP0DeviceAllowed()`):
+  device rounding mixed into the response matrix flagged `full457MeV`.
+- **Momentum matching** (`gpu_do_match_energy()`): the CPU-order Kahan sum, then `do_match_energy()`'s count
+  `Allreduce` and `KahanParallel()` over all ranks. So `ENERGY` with `MATCH_PARTICLES`/`MATCH_BEAMLINE` runs on the
+  device too; `set_central_momentum()` makes no collective calls.
+- **`RAMPRF`, `KICKMAP`/`UKICKMAP`:** gates removed (no collective calls of their own beyond the RF ones above).
+- **`motion()` types, `LSRMDLTR`, `MODRF`** (item 9): the fiducial selection and `findFiducialTime()` run the CPU
+  code; `gpu_track_motion()` and `gpu_track_lsrmdltr()` make `motion()`'s closing particle-count `Allreduce`.
+- **`WAKE`, `TRWAKE`:** `gpu_track_through_wake_mpi()` and `gpu_track_through_trwake_mpi()`, for a beam that is one
+  bunch over all ranks: `computeBunchTimeMeans_p()`, the time range over the workers, the "all binned" `MPI_LAND`,
+  the histogram sum and the final barrier, after `gpu_mpi_one_bunch_on_device()` (item 10) has made
+  `index_bunch_assignments()`'s calls.
+- **`RFCW`:** a run-wide one-bunch flag (`gpuSingleBunchBeamGlobal`, an `Allreduce` in `gpuSetBunchAssignments()`)
+  lets its wake paths choose before any collective call. With `LSC`, `gpuRfcwLscKickMpi()` makes the energy-change
+  reduction as `trackRfCavityWithWakes()` does in each branch (over all ranks in the kick method without
+  `WAKES_AT_END`; over the workers and only on a rank whose count isn't zero in the other two), then
+  `addLSCKick()`'s calls: the time range over the workers twice, this rank's peak current, the histogram sum,
+  `rms_emittance_p()` and the beam momentum's two sums. The kick-only offload inside a CPU `RFCW` stays on the CPU
+  under MPI (the beam is on the host there).
+- **`CWAKE`, `IMPEDANCE`, `ZLONGIT`, `ZTRANSVERSE`:** the combined-wake kernel calls a host voltage callback that makes
+  the CPU's sums over the workers before the FFTs (ZLONGIT: the `MPI_LAND` of "all binned", the histogram over the
+  bins between the bunch's ends, the particle total; ZTRANSVERSE: each plane's histogram), with the time range and
+  ZLONGIT's mean time from the CPU's routines. `gpu_cuda_runtime.cu`'s callback now also serves TIME mode
+  (`CWAKE`). Only rank 1 writes ZLONGIT's `WAKES`, as on the CPU; a verify build writes them from the device path
+  under MPI, since the CPU re-run is skipped there.
+- **`LSCDRIFT`:** `gpuTrackLscdriftMpi()`, each step's statistics from a host copy; a step with no time spread is the
+  CPU's loop on the host.
+- **`MATR`/`EMATRIX` first pass:** `gpuMatrSReference()`, the plain particle-order sum of s, then the count and sum
+  `Allreduce` over the workers.
+- **`CENTER`:** each coordinate's sum and count over all ranks, and for T `computeTimeCoordinates()`'s count and
+  `KahanParallel()` (made even when the offset is stored).
+- **`SCMULT`:** its sums were the device's own, this rank's only. With a distributed beam `insertSCeffects.cc` now
+  runs the CPU code for `initializeSCMULT()`, `accumulateSCMULT()` and the sums of `trackThroughSCMULT()` (bunch
+  count, `computeRmsCoordinate()`, the barriers) on a read-only copy, and the device kicks.
+- **Verify builds** skip the CPU re-run under MPI for these (it would repeat the collective calls on one rank) and
+  copy the device result to the host; the comparison with CPU Pelegant is the check for them.
+- **Not done:** CSR (`CSRCSBEND` and `CSRDRIFT` with CSR): the device loops live in `csbend.c` behind 47
+  `!USE_MPI` guards (done later the same day; see "gpu-Pelegant: CSR on by default" below). `LRWAKE` and
+  `IBSCATTER` (not in these items) and the beam sums (item 14) stay as they were.
+
+Two CPU Pelegant bugs found on the way, logged in Part 3 of `elegant-CPU-bugs-and-fixes.md`: the conditional
+energy-change `Allreduce` in two `RFCW` `LSC` branches (an emptied worker skips it), and `addLSCKick()` reading an
+emptied worker's unset time range (`find_global_min_max()` given the bin count). Because of the second, the new
+mixed-rank case has no `RFCW` with `LSC`; with every rank holding particles that path is bit-identical to CPU
+Pelegant.
+
+New feature cases: `mpi-rank-loses-all-wakes` (an `RCOL` empties the first worker before two `WAKE`s, a `TRWAKE`, an
+`RFCW` with wakes, a `CWAKE`, an `IMPEDANCE`, two `ZLONGIT`s, two `ZTRANSVERSE`s and an `LSCDRIFT`, with bunch IDs) and
+`mpi-rank-loses-all-helpers` (`CENTER`, `EMATRIX`, `MATR`, three `ENERGY`s). Both are bit-identical to CPU Pelegant at
+`-np 3`, `4` and `5`, in the normal and the verify build.
+
+Checks on challenger (one RTX PRO 4000 Blackwell), `mpiexec -np 4`, against CPU Pelegant built from the same working
+copy with `-Og` (`/local/GPU-Testing/results/2026-11-19_pelegant-items8-9`):
+
+- **The forced routine list** (261): all pass; 226 identical to CPU Pelegant, 21 within the envelope and 14 flagged,
+  the same tests as the run before `ZLONGIT`, `ZTRANSVERSE`, the helpers, `SCMULT` and the `RFCW` `LSC` kick moved.
+  Against that run 258 are identical: `scRing1` to `3` (`SCMULT` now on the device with a distributed beam) moved by
+  about 1e-11 relative in the sigmas, the size of their `CSBEND` rounding against the CPU. Against item 10 the new
+  flags are `accelBeta`, `accelBeta1` to `3` and `accelBeta5` (`RFCA`), `NLSJitter1`, `lsrMdltr1` to `6`, `twla1` and
+  `twla2`, which serial gpu-elegant flags against elegant too, and `full457MeV` within the envelope.
+- **The verify build on the forced routine list** (261): 260 pass, `ftable2` stopping at its first `FTABLE` as before.
+  4,910,269 element checks passed; the only 2 failures are that `FTABLE`. The paths that skip the CPU re-run under
+  MPI ran 122,247 times (momentum matching 81,228, `RFCW` 22,032, `WAKE` 8,592, `ZLONGIT` 6,006, `LSCDRIFT` 3,618,
+  `ZTRANSVERSE` 339, `CENTER` 270, `TRWAKE` 138, `LSRMDLTR` 24); their outputs are checked against CPU Pelegant
+  instead: 244 identical, 11 within the envelope, 5 flagged (`NLSJitter1`, `accelBeta2`, `accelBeta5`, `feedback4`,
+  `feedback5`, as in the normal build).
+- **The 340 Pelegant tests in default mode:** the same 334 finish and the same six fail. 310 identical to CPU
+  Pelegant, 15 within the envelope, 9 flagged; against item 10, 317 identical: the new flags of the routine list, plus
+  `cwigglerMoments2` (3 of 4,282 values, 1.4e-12 relative) and `geneticOpt1` (an optimizer path, flagged against the
+  CPU in item 10 too).
+- **The feature set under MPI** (631 cases, 613 run, new CPU reference `feature-cpu-og-631`): all pass; 493 identical,
+  114 within the envelope, and item 10's 6 flagged cases. The 25 that moved into the envelope are all of types turned
+  on here (9 `lsrmdltr-*`, 4 `twla-*`, 3 `rftmez0-*`, 8 RF and `RAMPRF` cases without output, `scmult-zero-length`);
+  serial gpu-elegant flags all 25 against elegant (`scmult-zero-length` beyond the envelope). The two new cases are
+  identical.
+- **The slow tests, `-np 2`, forced, one at a time:** all five finish (`touschek1` and `touschek3` in about 2,490 s
+  each). `SPX-Pulsed`, `latticeErrors6` and `touschek4a` are identical to the `CSBEND` run of item 8. `touschek1` and
+  `touschek3` lose the same 695 particles at the same passes and places as before. One row's coordinates moved by
+  up to 1e-9 relative from the `CSBEND` run, the rounding of their `RFCA`s, now on the device, so 14 rows (13
+  before) differ from CPU Pelegant in x, x', y, y' and p, by up to 7e-5 relative in x as before (amplified rounding).
+
+## gpu-Pelegant: CSR on by default (November 19, 2026)
+
+The rest of action item 8: `CSRCSBEND` and `CSRDRIFT` (with CSR, every model but `LSCBINS`) now run on the device
+in gpu-Pelegant as they do in elegant. Since November 13 elegant's CSR on the device has been csbend.c's own
+routines (`track_through_csbendCSR()`, `track_through_driftCSR()`, `track_through_driftCSR_Stupakov()`) with their
+loops over particles handed to the device (`gpu_track_csbend_csr_*`, `gpu_*_csbend_csr_histogram_device()`,
+`gpu_csr_drift_*`), so the CPU's collective calls are still in those routines. 34 of the 35 `#if defined(HAVE_GPU) && ... !USE_MPI`
+guards there, and three `#if !USE_MPI` inside the bend's wake step, kept the device steps out of the MPI build;
+they are gone (the one left is in the Stupakov slice analysis, which Pelegant stops on with `MPI_Abort`).
+`gpu_csr_csbend_resident_available()` no longer returns 0 under MPI. Three places needed more:
+
+- **The time range of the histogram.** The CPU's `prepareParticleCoordinateHistogram()` takes each rank's range and
+  then `find_global_min_max()` over all ranks. With a distributed beam `gpu_prepare_csbend_csr_histogram_device()`
+  now makes that call after the device's range (no finite value on a rank gives `DBL_MAX`/`-DBL_MAX`, as on the
+  CPU). From there it never sends csbend.c back to `binParticleCoordinate()`, which would find the range a second
+  time: a rank whose device can't bin after it bins on the host in the global range
+  (`binParticleCoordinateInRange()`, the tail of the CPU routine). The "all binned" `MPI_LAND`, the binned count
+  and the histogram's `MPI_Allreduce` stay in csbend.c and take the device's numbers; the wake is computed from the
+  summed histogram on every rank (on the device on device ranks, bit-identical to the CPU's since November 13).
+- **The end of a bend.** In elegant a device bend skips the preparation for a `CSRDRIFT` when none follows that
+  needs it. That preparation makes collective calls (the range and histogram sums, `rms_emittance_p()`), which the
+  master and any rank on the CPU always make, so with a distributed beam a device rank makes it too. It reads the
+  host's coordinates, so there the bend's exit transform is the CPU's after the beam comes back, as in serial when a
+  `CSRDRIFT` that needs the preparation follows.
+- **`CSRDRIFT` with nothing to apply.** `track_through_driftCSR()` sums the particle count over all ranks on every
+  call under MPI, CSR or not, before it decides there is no wake. So with a distributed beam every `CSRDRIFT` but
+  `LSCBINS` goes through that routine on a device rank (`gpuCsrDriftElementSupported()`,
+  `gpu_track_through_driftCSR()`), and without a wake it drifts on the device (`gpu_csr_drift_plain()`).
+
+Verify builds don't run a whole `CSRCSBEND` or `CSRDRIFT` a second time on the CPU under MPI (it would repeat the
+collective calls on one rank); the device's steps are checked where they run (histogram, wake, body slices, kicks,
+drift advances, the last wake), as in serial. In the verify build a `CSRCSBEND` never took the device entry (the
+guard's `verify: CSRCSBEND ... under MPI` line never appeared): the bend uploads the beam before its body, so its
+body, kicks and wake are checked but not the device's entry transform. The normal build takes that entry: the 22 CSR
+feature cases run under MPI with `ELEGANT_GPU_VERBOSE=1` all make CSR steps on the device (264 to 687 per run) and
+none falls back at the entry (`feature-csr22-verbose`). The MPI block of `gpuBaseInit()` no longer turns CSR off.
+Serial gpu-elegant is unchanged.
+
+New feature cases `mpi-rank-loses-all-csr` (Stupakov drifts: with a wake, with none on the first pass, and a
+`CSR=0` linear drift) and `mpi-rank-loses-all-csr-plain` (the plain model): an `RCOL` empties a worker before two
+`CSRCSBEND`s, which then tracks them on the CPU while the others use the device. Two cases because Pelegant's
+master never clears the `CSRDRIFT` model at a new bend, so it stops when one line mixes models (CPU bug logged in
+Part 3 of `elegant-CPU-bugs-and-fixes.md`). Both are identical to CPU Pelegant at `-np 3`, `4` and `5`, normal and
+verify build (735 checks of CSR device steps, no failure). Three deliberate mistakes, one at a time from an
+environment variable in a temporary build: without the device's `find_global_min_max()` both cases stop at once;
+skipping the end-of-bend preparation hangs the Stupakov case (the plain one needs the preparation anyway, so it
+passes, as it should); sending a `CSRDRIFT` without a wake past the routine hangs both.
+
+Checks on challenger (one RTX PRO 4000 Blackwell), `mpiexec -np 4` unless stated, against CPU Pelegant built from the
+same working copy with `-Og` (`/local/GPU-Testing/results/2026-11-19_pelegant-csr`):
+
+- **The 31 CSR decks of the forced list** (the routine list's 28 and `LCLS4`, `LCLS5`, `momAp6`): all pass, 25 with
+  CSR on the device (`CLIC1`, `CLIC2`, `lsc1`, `lsc2`, `momAp6` and `rcol2` make no CSR step there). The
+  routine list's 28 are identical to the GPU reference made before the port (`routine-gpu-3` of items 8 and 9) and
+  26 to CPU Pelegant, with `NLSJitter1` flagged and `rfdf3` within the envelope, as before; `LCLS4`, `LCLS5` and
+  `momAp6` are identical to CPU Pelegant.
+- **The forced routine list** (261): all pass, all 261 identical to `routine-gpu-3`; against CPU Pelegant 226
+  identical, 21 within the envelope and 14 flagged, the same tests as before.
+- **The verify build on the forced routine list** (261): 260 pass, `ftable2` stopping at its first `FTABLE` as before
+  (its 2 failures are the only ones). 5,358,164 element checks passed (4,910,269 before): 195,883 of them are CSR
+  device steps in 23 decks (`CSRDRIFT` 111,459, `CSRCSBEND` body slices and kicks 66,384, the `CSRDRIFT` wake
+  18,040), the rest the drifts, matrices and apertures now kept on the device around them; another 213,924 wake
+  checks (histogram, T1, T2, dGamma) passed. The outputs are identical to the verify run before the port and, against
+  CPU Pelegant, 244 identical, 11 within the envelope and the same 5 flagged.
+- **The 340 Pelegant tests in default mode:** the same 334 finish and the same six fail; 310 identical to CPU
+  Pelegant, 15 within the envelope, the same 9 flagged. Against the run before the port 333 are identical;
+  `geneticOpt1`, which doesn't repeat, is the other.
+- **The feature set under MPI** (633 cases, 615 run, new CPU reference `feature-cpu-og-633`): all pass; 495
+  identical, 114 within the envelope and the same 6 flagged (`ftable-quad-kicks`, `magnet-ccbend-centroids`,
+  `magnet-csbend-kick-limit`, `magnet-csbend-misalignment`, `search-frequency-map-program-fallback`,
+  `search-frequency-map-program-inexact-stays`). The 613 cases of the run before the port are all identical to it,
+  the 20 CSR cases among them (on the CPU then) included; the two new cases are identical to CPU Pelegant.
+  `csr-drift-stupakov-output` stays out under MPI: CPU Pelegant can't open its Stupakov output.
+- **The slow tests** (`-np 2`) have no CSR element and were not run again.
+
+## gpu-Pelegant: the 29 port types on by default (November 19, 2026)
+
+Action item 11: the types moved to the device on November 15 (`gpuPortTypes` in `gpu_ports_host.h`: `KPOLY`,
+`HKPOLY`, `MBUMPER`, `RMDF`, `MRFDF`, `SHRFDF`, `RFTM110`, `STRAY`, `ALPH`, `KSBEND`, `BOFFAXE`, `GFWIGGLER`,
+`PFILTER`, `SAMPLE`, `CLEAN`, `EMITTANCE`, `TWISS`, `REMCOR`, `MHISTOGRAM`, `CPICKUP`, `CKICKER`, `SCATTER`,
+`DSCATTER`, `MATTER`, `PEPPOT`, `CBSCAT`, `BUMPER`, `IONEFFECTS`, `SLICE`) were all off under MPI
+(`gpuPortReadSettings()`). They now follow the same settings as in elegant: on by default,
+`ELEGANT_GPU_ENABLE_<TYPE>=0` keeps one on the CPU.
+
+Each CPU routine was read for the collective calls it makes, and each device path against it:
+
+- **No collective calls, nothing to change** (15): `KPOLY`, `HKPOLY`, `RMDF` (each rank's first particle, as on the
+  CPU), `STRAY`, `ALPH`, `KSBEND`, `BOFFAXE` (its output files are the CPU's, which writes none under MPI),
+  `GFWIGGLER`, `SAMPLE` and `REMCOR` (each rank's own particles), `SCATTER`, `DSCATTER`, `MATTER` and `PEPPOT` (each
+  rank's own `random_2`), and `MHISTOGRAM` (each rank's own histograms, as on the CPU).
+- **The CPU's code with its calls already** (8): `MRFDF`, `SHRFDF` and `RFTM110` take their fiducial time from the
+  CPU's `set_up_*()` on a read-only copy, with its `MPI_Allreduce`s and `KahanParallel()`; `TWISS`, `CPICKUP`,
+  `CKICKER`, `CBSCAT` and `IONEFFECTS` run their CPU routines on a host copy (`GPU_HOST_COORD`), and `IONEFFECTS`
+  replaces only the Gaussian field's kicks to the electrons, after which its reductions follow as on the CPU.
+- **Changed** (6):
+  - `BUMPER` and `MBUMPER`: the fiducial time is the mean over the workers with a distributed beam
+    (`gpuPortKickerMeanTime()`: the count and the sum, two `MPI_Allreduce` calls over `workers`, as
+    `track_through_kicker()` and `track_through_mkicker()`).
+  - `PFILTER`: with a distributed beam the percentiles come from `approximate_percentiles_p()`, and the centered
+    reference from the sums of `itop` and the momenta over all ranks divided by `itop_total + n_processors`, as in
+    `track_through_pfilter()`; only workers add their momenta.
+  - `CLEAN`: the centroids, the count and the deviations are summed over the workers on every worker, as in
+    `remove_outlier_particles()`.
+  - `EMITTANCE`: the particle count goes to the master (`MPI_Reduce`) before the beam sums, as in
+    `transformEmittances()`.
+  - `SLICE`: its device steps are compiled for serial gpu-elegant only (`slicePoint.c`). Under MPI it reads a
+    read-only host copy and runs the CPU's code, with `gpu_port_host_begin()` keeping the CPU's sums on the CPU, so
+    the beam stays on the device.
+- **Verify builds** skip the CPU's second run of `PFILTER`, `CLEAN` and `EMITTANCE` under MPI (it would repeat their
+  collective calls on one rank) and copy the device's result to the host, the lost rows included
+  (`gpuPortVerifyRerunMakesMpiCalls()`; `gpuCopyApertureLossRowsToHost()` leaves those rows to the second run in that
+  build). The kickers and the RF deflectors run again as before: their fiducial time is set by then, so the second
+  run makes no call.
+
+CPU Pelegant hangs at a `BUMPER` or `MBUMPER` after a worker has lost every particle: both routines return before
+the fiducial time's sums when they have no particles (logged in Part 3 of `elegant-CPU-bugs-and-fixes.md`, seen at
+`-np 4`). gpu-Pelegant does the same, since that rank is on the CPU.
+
+New feature case `mpi-rank-loses-all-ports` (634 in the suite): a `BUMPER` and an `MBUMPER` before the `RCOL` that
+empties a worker, and after it a `PFILTER` with percentiles each pass, one with a centered momentum limit, a `CLEAN`,
+an `EMITTANCE`, a drift and a `SLICE`. Identical to CPU Pelegant at `-np 3`, `4` and `5`, in the normal and the
+verify build (61, 117 and 122 checks, no failure). Six deliberate mistakes, one at a time from an environment
+variable in a temporary build, at `-np 4`: the kickers' local mean changes the output; the local percentiles, the
+local centered reference, `CLEAN` without its sums and `EMITTANCE` without its count each hang; `SLICE` without its
+host copy changes the output. The last needed two changes to the case: its first version had `centroid` and `sigma`
+output, whose sums after each element refresh the host copy, and `SLICE`'s own sums refresh it again before each
+slice, so only the times, read before them, can be stale: the drift before `SLICE` moves them on the device.
+Serial elegant and gpu-elegant differ on the case by rounding in the `WATCH` sums only.
+
+Checks on challenger (one RTX PRO 4000 Blackwell), `mpiexec -np 4` unless stated, against CPU Pelegant built from the
+same working copy with `-Og` (`/local/GPU-Testing/results/2026-11-19_pelegant-item11`):
+
+- **The forced routine list** (261): all pass. 57 decks have port types; 45 are identical to the CSR reference
+  (`2026-11-19_pelegant-csr/routine-gpu`) and 12 moved: `matter1`, `matter2`, `physAp1`, `physAp2`, `scatter1`,
+  `scatter2`, `scatter4` and `trackingInterrupt1` within the envelope, `fiducial1` and `losses3` (`SCATTER`),
+  `ionEffects1` (`IONEFFECTS`) and `maxamp4` (`RFTM110`) flagged. Serial gpu-elegant flags the same four against
+  elegant in the same files, with values outside the envelope in like numbers (42, 64,659, 87 and 2,964 against 3,
+  62,816, 89 and 146 here; `four-serial-*`), and `ionEffects1`'s macro-ion counts change in both. Against CPU
+  Pelegant 214 identical, 29 within the envelope, 18 flagged: the CSR reference's 14 and these four.
+- **The verify build on the forced routine list** (261): 260 pass, `ftable2` stopping at its first `FTABLE` as before
+  (its mismatches are the only ones). 5,493,834 element checks passed (5,358,164 before) and the same 213,924 wake
+  checks; the log has `verify: CLEAN tracked on the device under MPI` 36,093 times, `PFILTER` 120 and `EMITTANCE` 6.
+  The outputs are identical to the verify run before item 11 and, against CPU Pelegant, 244 identical, 11 within the
+  envelope and the same 5 flagged.
+- **The 340 Pelegant tests in default mode:** the same 334 finish; 310 identical to CPU Pelegant, the same 15 within
+  the envelope and 9 flagged; 333 identical to the CSR run, `geneticOpt1`, which doesn't repeat, the other.
+- **The feature set under MPI** (634 cases, 616 run, new CPU reference `feature-cpu-og-634`): all pass; 482
+  identical, 128 within the envelope and the same 6 flagged. Of the 615 cases of the CSR run, 601 are identical to it
+  and 14 with port types moved within the envelope (`bumper-arc`, `bumper-kicks-b2`, `gfwiggler-harmonics`,
+  `rftm110-cavity`, `scatter-gaussian`, `scatter-gaussian-every` and eight `matter-*` cases), all 14 within the
+  envelope in serial as well; the other 97 cases with port types are identical. The new case is identical to CPU
+  Pelegant.
+- **The slow tests** (`-np 2`): only `SPX-Pulsed` has a port type (a `PFILTER` without centering). Rerun alone, it is
+  identical to the GPU run before item 11 and to CPU Pelegant.
+
+## gpu-Pelegant: the batched tune and search programs on by default (November 19, 2026)
+
+Action item 12: the batched tune and search programs (frequency maps, tune footprints, momentum aperture and
+line aperture searches) were off under MPI (`gpuBaseInit()`, and stubs in `gpu_stub.c` that returned 0 in front
+of the serial code). In required mode each rank then tracked its trials one particle at a time on the device:
+`search-aperture-eleven-line` took 1,398 s against 1.7 s on the CPU. They now follow the same settings as in
+elegant.
+
+In these commands Pelegant deals the work out to every rank, the master included, and `distributedBeam` is 0,
+so each rank's `do_tracking()` calls are its own and make no collective call (no scatter or gather); the
+results are gathered when the command ends. The programs already refuse elements that make collective calls
+(`HAS_MPI_COLLECTIVE`, `UNIPROCESSOR`). So each rank runs the program on its own share, which must be the share
+the CPU's loop gives it:
+
+- **Frequency map** (`frequencyMap.c`): the points with `index % n_processors == myid`, in the loop's order,
+  so each rank writes the same rows to its part of the parallel file.
+- **Tune footprint** (`tuneFootprint.c`): the energies with `idelta % n_processors == myid` (Pelegant makes
+  `ndelta` a multiple of the ranks) and the x-y points with `(ix * ny + iy) % n_processors == myid`, in the
+  rank's slots, which the master gathers.
+- **Momentum aperture** (`momentumAperture.c`, `gpu/momentum_search.h`): the independent and the generic
+  batched searches take the jobs of the CPU's loop, replayed by `momentumJobsOfThisRank()` (the elements, or
+  with `output_mode=1` the element sides, dealt out by `jobCounter`), with each task's output row on its rank.
+  That replay matters: with `output_mode=0` CPU Pelegant counts only a rank's own elements toward
+  `process_elements`, so it searches up to `n_processors` times as many as elegant (CPU bug logged in Part 3).
+  The `output_mode=2` grid search stays serial: Pelegant has its own (`multiparticleLocalMomentumAcceptance()`).
+- **Line aperture search** (`aperture_search.c`): Pelegant's own algorithm, `do_aperture_search_line_p()`,
+  tracks every step of every line of a split, each rank its share, and sums the results with `MPI_Allreduce`;
+  its rules for the loss columns differ from serial's, so serial's batched search can't stand in. Each rank now
+  tracks its trials of a split as one batch. Then, as serial's `confirmBatchedApertureLines()` does, the rank
+  that owns each line's last survivor and first loss tracks them again on the CPU
+  (`confirmBatchedApertureSplit_p()`); the loss columns take the CPU's coordinates, and if any rank disagrees
+  every rank starts the search again a trial at a time. The check makes collective calls, so all ranks decide
+  alike whether to batch (an `MPI_Allreduce` of the decision). The device-resident aperture search isn't used
+  (`gpu_batched_aperture_search_worthwhile()` doesn't count it under MPI).
+
+The thresholds (`ELEGANT_GPU_MIN_BATCHED_TUNE_PARTICLES`, `ELEGANT_GPU_MIN_BATCHED_SEARCH_PARTICLES`) take the
+whole search, as in serial, so gpu-Pelegant batches the searches gpu-elegant batches, whatever the rank count; a
+rank with no share has nothing to track. At first they took each rank's share, and the feature cases, sized for
+serial, fell back to single particles on every rank. A rank's share is still what the element thresholds and the
+fused tune program's 64 particles see: in auto mode the line searches of `search-aperture-csbend-high-order` and
+`search-aperture-radiation` (58 trials a rank) stay on the CPU, and so does `search-tune-footprint-device-history`'s
+program (21 points a rank). `gpuTuneProgramSelectDevice()` picks each rank's device as `gpuBaseInit()` does.
+
+New feature case `mpi-search-small-shares` (635 in the suite), for searches with fewer jobs than ranks: a frequency
+map of 3 points, a tune footprint of 8 energies and 3 x-y points, a momentum aperture search at one `QF` with
+`output_mode=1` (two sides), and a one-line `find_aperture` of 3 steps in 2 splits, with both batched thresholds
+at 2 (`suite.json`). Identical to CPU Pelegant at `-np 3`, `4` and `5`, in the normal and the verify build (15,498,
+15,781 and 16,064 checks, no failure); at `-np 4` one rank has no frequency-map point and two have no momentum side.
+
+Six deliberate mistakes, one at a time from an environment variable in a temporary build, at `-np 4` on the new
+case and four search cases (`search-aperture-three-line`, `search-frequency-map-program`, `search-momentum-generic`,
+`search-tune-footprint-program`), against CPU Pelegant:
+
+1. every rank maps every frequency-map point: both frequency maps fail (signal 9);
+2. a footprint batch reports the wrong energy: the footprint outputs change;
+3. the momentum searches take every element instead of the CPU's jobs: both momentum cases change;
+4. one rank skips the line check's collective calls: both line searches hang;
+5. the line search maps its trials to the wrong steps, check on: the check catches it, the search restarts a trial
+   at a time (`batched parallel aperture search disagreed with the CPU`) and the outputs are unchanged;
+6. the same without the check: `search-aperture-three-line` changes.
+
+A first version of mistake 2, which numbered each rank's energies from 0, changed nothing: the index only orders a
+rank's energies, and they sort the same way numbered from 0, so it wasn't a mistake and was replaced.
+
+Checks on challenger (one RTX PRO 4000 Blackwell), `mpiexec -np 4` unless stated, against CPU Pelegant built from the
+same working copy with `-Og` (`/local/GPU-Testing/results/2026-11-19_pelegant-item12`):
+
+- **The 57 search cases of the feature set** (`search57.txt`, the new case included): identical to CPU Pelegant at
+  `-np 3`, `4` and `5`, and in the verify build at `-np 4` (2,708,894 element checks and 20 tune-program checks, no
+  failure, no line search restarted). Three of them had differed in item 11's run and now match CPU Pelegant:
+  `search-frequency-map-program-fallback` and `search-frequency-map-program-inexact-stays` (flagged) and
+  `search-aperture-apcontour-two` (rounding). `search-aperture-three-line` and `search-aperture-eleven-line`, left
+  out until now (391 s and 1,398 s of single particles on the device), run in 48 s and 65 s, against 0.4 s and 1.0 s
+  for CPU Pelegant and 0.4 s for serial gpu-elegant: each rank tracks a split's batch element by element through
+  256 passes (22,528 element calls, 16 s a rank with four ranks sharing the GPU). That is a speed matter, for the
+  items that need several GPUs. In auto mode `search-tune-footprint-device-history` (at every rank count) and the
+  two line searches with 58 trials a rank (at `-np 4` and `5`) stay on the CPU, exempt in `suite.json`.
+- **Serial gpu-elegant** (`gpu-elegant-sm_120`, rebuilt): the 57 cases are identical to the November 17 binary and to
+  elegant.
+- **The feature set under MPI** (635 cases, 619 run, new CPU reference `feature-cpu-og-635`): all pass; 488
+  identical, 127 within the envelope and 4 flagged (item 11's 6 less the two frequency-map cases). Of the 616 cases
+  of item 11's run, 613 are identical to it and the other three are the three above.
+- **The forced routine list** (261): all pass and identical to item 11's run (it has no search deck); against CPU
+  Pelegant 214 identical, 29 within the envelope and the same 18 flagged.
+- **The 340 Pelegant tests in default mode:** the same 334 finish; 310 identical to CPU Pelegant, the same 15 within
+  the envelope and 9 flagged; 333 identical to item 11's run, `geneticOpt1`, which doesn't repeat, the other. All 28
+  decks with a search are identical to CPU Pelegant. Where the batched programs now run in default mode their times
+  move, with two tests at a time, so eight ranks share the GPU: `ccbend6` from 273 s to 159 s, but `momAp4` from
+  21 s to 153 s, `touschek4` and `touschek7` from 128 s to 364 s, `fmap3` from 10 s to 50 s and `dynAp6` from 0.3 s
+  to 5.7 s (CPU Pelegant: 356, 27, 152, 145, 15 and 0.3 s). Whether the searches pay with every rank on one GPU is
+  a timing question, set aside with the items that need several GPUs. `/local` filled up during the first run, so
+  this one was made again with its outputs on the root disk, and they were moved to the results folder once
+  `/local` had room.
+
+## gpu-Pelegant: forced mode for the 30 search tests (November 30 to December 1, 2026)
+
+Action item 13. The 30 Pelegant tests with a search deck (`forced-searches.txt`: frequency maps, dynamic and
+line apertures, momentum apertures, Touschek tracking) had run only in default mode. They now ran in forced mode
+(`test-lists/gpu-forced-64.env`: required mode, thresholds 64) on challenger (one RTX PRO 4000 Blackwell), against
+CPU Pelegant built from the same working copy with `-Og` (rebuilt; the same code as November 18). No code changed
+(`/local/GPU-Testing/results/2026-11-30_pelegant-item13`, `COMMANDS.md` there).
+
+**Several ranks on one GPU.** The first forced run (`-np 4`, two tests at a time, so eight processes on the GPU)
+took 6 h 50 min and 11 tests timed out at an hour. They weren't hung. A search trial tracks one particle, so its
+device session is bound by latency, and the GPU time-slices between processes: momAp7's sessions cost 69 µs per
+element with one process, 278 with two, 561 with four and about 1,000 with eight, so the total rate stays the same
+and fewer tests at a time gain nothing. With CUDA MPS (a control daemon under the user's account with a private
+pipe directory; each run sets `CUDA_MPS_PIPE_DIRECTORY` and `CUDA_MPS_LOG_DIRECTORY`) the processes share the GPU
+at once: 83 µs per element at `-np 4`, the tests 7 to 20 times faster, and every output identical to the run without
+MPS (9 tests rerun under MPS, and later the 17 that finished in both full runs). Every run below used MPS.
+
+Checks, two tests at a time:
+
+- **Forced, `-np 4`** (1 h 34 min): 28 pass, `inelasticScattering2` and `inelasticScattering3` fail as on the CPU,
+  none time out. Against CPU Pelegant 22 are identical and 6 differ by rounding. In momAp5, momAp7, momAp9 and
+  momAp10 only the lost particles' coordinates and tunes differ (tunes by up to 6e-10, positions by up to
+  4.7e-10 m, the loss position `sLostNegative` by 2.65e-8 m, which is the position change over the slope at the
+  aperture); the momentum apertures and every integer column are identical. In touschek4 only the loss
+  coordinates in `run.los` differ (`x` by 4.6e-11 m, `s` by 3.6e-9 m), and in touschek7 a closed orbit 1.1e-17 m
+  apart grows into the loss coordinates and rates (2e-11 relative). On the CPU alone, an input changed by 1e-14
+  relative (`x_initial` or `y_initial` of the momentum search, `emit_x` of the Touschek run; for touschek7 a
+  `VKICK` error amplitude by 1e-13) moves the same columns by the same amount within a factor of 2 to 3, or by more.
+- **Repeat:** all 28 identical to the first run.
+- **Verify build, `-np 4`** (`ELEGANT_GPU_VERIFY=1`, `ELEGANT_GPU_AVOID_SHORT_GPU_ISLANDS=0`): 26 pass and their
+  outputs are identical to CPU Pelegant, as verify mode goes on from the CPU's result; daLine4 and momAp5 ran past
+  the harness's limit of an hour (which it won't raise), so they ran again by hand without one (1 h 44 min and
+  66 min): both identical to CPU Pelegant. 1,327,273,425 element checks in the 28 tests, none failed; all but
+  1,692,161 have no difference at all. The rest are rounding in `track_through_csbend` (nearly all),
+  `simple_rf_cavity`, `multipole_tracking2` and CSBEND stable-loss tracking: the largest is 7.3e-12 absolute
+  (RF, 1.9e-13 relative, a large coordinate) or 2.8e-10 relative (CSBEND, 3.4e-21 absolute, a coordinate near
+  zero), inside the check's limits (`ELEGANT_GPU_COMPARE_ABS` 1e-12 or the relative limit).
+- **Forced, `-np 3`** (1 h 46 min): 28 pass; against CPU Pelegant at `-np 3` the same 6 tests differ, with the same
+  columns and maxima. Between `-np 3` and `-np 4` 19 tests change on the CPU and on the GPU alike, because those
+  outputs depend on how the work is split over the ranks.
+
+The verify logs print every check (102 GB for the 30 tests); the two runs by hand kept only the checks with a
+difference.
+
+## gpu-Pelegant: beam sums on the device (December 1, 2026)
+
+Action item 14. With a distributed beam, `gpu_beam_sums_enabled()` returned 0, so every beam sum in gpu-Pelegant
+(the centroid and sigma files at every element, `WATCH` parameter sums, the final properties) copied each worker's
+whole beam back to the host for Pelegant's `accumulate_beam_sums1()`. Serial gpu-elegant has made these sums on the
+device since November 6.
+
+Pelegant's routine sums each worker's particles and adds the workers together with MPI reductions: the centroid sums
+and particle count, then the extremes (s and t about the whole beam's centroid), then the products about that
+centroid. The routine now keeps all of those MPI calls, on every rank, and a worker whose beam is on the device takes
+its own share from two device passes instead of copying its beam back:
+
+- `gpu_distributed_beam_sums_first()`, before the centroid reduction: the count, the coordinate and time sums, the
+  extremes (s and t not yet about the centroid), and the spin sums (`gpuCudaBeamSumsFirstPass()`, the first half of
+  `gpuCudaBeamSums2()`; it leaves the particle times on the device);
+- `gpu_distributed_beam_sums_centered()`, after it: the products about the whole beam's centroid, in Pelegant's
+  `Sij_p` order, with `BEAM_SUMS_SPARSE`'s skipped products 0 (`gpuCudaBeamSumsCenteredPass()`, the second half).
+
+The s and t extremes are the device's less the centroid: subtraction keeps the order, so they equal the CPU's. The
+master, which has no particles, runs the CPU code as before. A worker decides alone
+(`gpu_distributed_beam_sums_enabled()`: distributed beam, true parallel, the sums and thresholds gpu-elegant puts on
+the device), since either way it makes the same MPI calls. `exact_normalized_emittance`, time and particle-ID
+filters stay on the CPU, as in serial. CPU Pelegant adds each worker's share with Kahan sums (`USE_KAHAN`), the device
+with plain sums, so a worker's share differs by rounding. `ELEGANT_GPU_ENABLE_DISTRIBUTED_BEAM_SUMS=0` keeps the
+sums on the CPU. The `WATCH` parameter output still copies the beam back under MPI for its other sums
+(`gpu_watch_parameters_supported()` is serial only). The only CPU change is that `Sij_p` is zeroed first: its skipped
+products went into the MPI sum uninitialized and were then discarded.
+
+The verify build makes the CPU's share too and checks the device's against it on each worker
+(`gpu_verify_distributed_beam_sums()`: count, centroid sums, spin sums, extremes, products), then goes on with the
+CPU's. A deliberate mistake (the x sum off by 1e-6 relative) first passed: the fixed absolute tolerance, 1e-10, is
+larger than that error in a 1e-5 m centroid. Each sum's absolute tolerance is now the relative tolerance (1e-10) times
+the size of its terms (the largest |coordinate| for a centroid sum, the largest distances from the centroid for a
+product, 1 for spin), and the mistake fails as it should. Serial `compareReductionArrays()` keeps the fixed 1e-10.
+
+New feature case `mpi-distributed-beam-sums` (636 in the suite): centroid and sigma files, a parameter-mode `WATCH`,
+spin and an `RCOL` that leaves the workers different numbers of particles, then `exact_normalized_emittance`. At
+`-np 3`, `4` and `5` the spin run's centroid and sigma files are within the envelope of CPU Pelegant (largest 4e-13
+relative, the s extremes) and the exact-emittance run is identical; each worker's copies back for the sums went from
+37 to 0. The verify build: 744, 1,116 and 1,488 checks, none failed, outputs identical to CPU Pelegant; centroid sums
+within 1.3e-13 relative, products 3.8e-13, extremes exact.
+
+Six deliberate mistakes, one at a time from `ELEGANT_GPU_MUTATE` in a temporary build in its own directories, on the
+new case at `-np 4`:
+
+1. the device's spin sums dropped: the spin centroids change;
+2. the products about each worker's own centroid: the sigma file changes (4e-4 relative);
+3. s and t extremes not about the centroid: `ma5`, `ma7`, `minimum5`, `minimum7` change;
+4. one worker's count off by one: `Particles` and both files change;
+5. a worker on the device skips the extremes' MPI reductions: the run hangs;
+6. the x sum off by 1e-6 relative: `Cx` changes, and the verify build stops (after the tolerance change above).
+
+Checks on challenger (`mpiexec -np 4`, no MPS), against CPU Pelegant built from the same working copy with `-Og`
+(rebuilt; identical to item 12's CPU reference on all 619 common feature cases)
+(`/local/GPU-Testing/results/2026-12-01_pelegant-item14`):
+
+- **The forced routine list** (261): all pass. Against item 12's run 133 identical, 57 within the envelope and 71
+  flagged; against CPU Pelegant 113, 67 and 81 (item 12: 214, 29, 18). Only beam-sum outputs changed (`.cen`, `.sig`,
+  `.fin`, `WATCH` parameter files); no particle, loss or bunch output. The 18 flagged before are still the 18 (one
+  more `.fin` in `fiducial1`); the 63 new ones are flagged only in `.sig` and `.fin`: the s extremes where every
+  particle has the same s (up to 3.6e-12 m), and beam Twiss and emittances where the emittance is near zero
+  (`script2`, whose beam has no x' spread: CPU emittance 0 and betaxBeam 0, GPU 1.5e-33 and -7.7e5). Serial
+  gpu-elegant flags the same decks in the same columns against the CPU (the 660 comparison of November 16).
+- **The feature set under MPI** (636 cases, 620 run, new CPU reference `feature-cpu-og-636`): all pass; 224
+  identical, 392 within the envelope and 4 flagged (item 12: 488, 127, 4). `magnet-kquad-apcontour-isr` is newly
+  flagged and `magnet-csbend-misalignment` no longer: its vertical beam Twiss and emittances differ by 1.4e-9 relative
+  (the suite's envelope is 1e-9) where alpha is -1,500 to -3,400, and the emittance from <yy><y'y'> - <yy'>^2
+  magnifies rounding by about 1 + alpha^2. Serial gpu-elegant has the same columns at 1.9e-10 in that case. Against
+  item 12's run only beam-sum outputs changed, and `fofb-control`'s BPM statistics (8e-13 relative).
+- **The verify build, forced routine list:** 260 pass, `ftable2` stops at its first `FTABLE` as before; 12,337,169
+  checks, of them 6,623,670 of the new per-worker sums in 103 decks, none failed. Against CPU Pelegant the same 244
+  identical, 11 within the envelope and 5 flagged as item 11's verify run.
+- **The 340 Pelegant tests in default mode** (40 minutes): the same 334 finish; against CPU Pelegant 297
+  identical, 15 within the envelope and 22 flagged (item 12: 310, 15, 9). The 13 new ones are flagged only in `.sig`:
+  s extremes (1 to 6 ulp of s) and beam Twiss values (1e-11 relative or less). Against item 12's run only `.cen`,
+  `.sig` and `WATCH` files changed, and `geneticOpt1`, which doesn't repeat.
+- **Serial gpu-elegant** (`gpu-elegant-sm_120`, rebuilt): the new case within the envelope of elegant, as before.
+
+CPU bug found and logged (Part 3 of `elegant-CPU-bugs-and-fixes.md`): Pelegant writes zeros in the sigma file's spin
+columns, which serial elegant fills, since the MPI half of `accumulate_beam_sums1()` never sums the spin products.
+gpu-Pelegant does the same.
+
+Timing (December 2, 2026), LCLS-II timing decks (`GPU-Testing/cases/timing/lcls2-si*`, centroid and sigma output at
+every element), gpu-Pelegant -np 5 with `ELEGANT_GPU_ENABLE_DISTRIBUTED_BEAM_SUMS=0` (copies, as before) and with
+item 14, medians of 3 alternating runs:
+
+| Host | Particles | Sums copied | Item 14 | Gain |
+| --- | ---: | ---: | ---: | ---: |
+| challenger, 4 workers on one RTX PRO 4000 | 200,000 | 80.2 s | 31.6 s | 2.5x |
+| Swing, 4 A100s (one a worker) | 50,000 | 54.8 s | 29.8 s | 1.8x |
+| Swing, 4 A100s | 100,000 | 100.3 s | 51.0 s | 2.0x |
+| Swing, 4 A100s | 200,000 | 191.8 s | 90.6 s | 2.1x |
+
+Copies per worker and step fall from 2,313 to 15. Outputs, sums copied against item 14, on both hosts: 17 of 19
+files identical, `run.cen` within the envelope, `run.sig` flagged in two rounding classes: the s extremes (1 to 3
+ulp of s, from the centroid's summation order) and the dispersion-corrected emittance and beam Twiss at 1 to 9 rows
+inside the bunch compressors (at most 2.8e-9; there `computeEmitTwissFromSigmaMatrix()` turns 1e-16 relative noise
+in the sigma entries into up to 1.6e-9). Repeats are identical.
+
+On Swing, Pelegant's parallel output dominates this deck unless a write buffer is set: the same gpu-Pelegant
+run takes 93.8 to 102.2 s as is, 23.4 s with its 8 WATCH elements turned into MARK, and 16.3 s with
+`&global_settings mpi_io_write_buffer_size = 1048576` (outputs identical), against 20.3 s for serial gpu-elegant
+on one A100. SDDS's MPI writer is unbuffered by default, which Open MPI there handles slowly (about 3 s per 13 MB
+`WATCH` file even in node-local `/dev/shm`; ROMIO = OMPIO; logged in Part 3 of `elegant-CPU-bugs-and-fixes.md`).
+Without `WATCH` output item 14's gain on Swing is 4.6x to 5.3x (120.9 s to 22.8 and 26.2 s).
+Outputs at equal rank counts: CPU Pelegant -np 5 against gpu-Pelegant -np 5 differs in fewer files than CPU
+Pelegant -np 5 against CPU Pelegant -np 64, so the GPU differences are within this deck's own sensitivity to
+summation order (amplified through wakes, CSR and trajectory correction, as reviewed for serial gpu-elegant in
+November). Details:
+`GPU-Testing/results/2026-12-02_pelegant-item14-swing/COMMANDS.md`.
+
+## Where the last kick-map and Touschek differences start (December 2, 2026)
+
+Action item 16: the device kernel behind the 4e-12 m closed-orbit difference in `latticeErrors6` (serial too) and the
+element where `touschek1` and `touschek3` drift apart. Method: the serial `GPU_VERIFY` build with zero tolerance
+(`ELEGANT_GPU_VERIFY=1 ELEGANT_GPU_COMPARE_ABS=0 ELEGANT_GPU_COMPARE_REL=0 ELEGANT_GPU_AVOID_SHORT_GPU_ISLANDS=0`, the
+routine's forced settings), which stops at the first bit that differs, element by element. Two device kernels
+multiplied in another order than the CPU:
+
+- **`UKICKMAP` and `GKICKMAP` kicks** (`latticeErrors6`). `trackUndulatorKickMap()` computes `H = pRef*(1 + delta)/eomc`
+  and adds `dxpFactor*sqr(fieldFactor/H)[/nKicks]*kickSign`; `trackKickMap()` multiplies by
+  `factor/((1 + delta)*kickSign*nKicks)`. The device used one host constant, `kickScale`, divided by `(1 + delta)^2` or
+  `(1 + delta)`, and `radCoef*deltaFactor*deltaFactor` for `radCoef*sqr(deltaFactor)`. `GPU_KICKMAP_DATA` (`gpu_base.h`)
+  now carries `factor`, `fieldFactor`, `eomc`, `kickSign` and `singlePeriodMap` instead, filled by
+  `gpuPackKickMapTracking()` and `gpuPackUndulatorKickMapTracking()` (`gpu_stub.c`), and `gpuKickMapTrackParticle()`
+  (`gpu_cuda_runtime.cu`) follows the CPU's order. In required mode the deck's single closed-orbit particle goes to
+  the device, which is why only forced runs differed: the first difference was `SEPMAP02` (`UKICKMAP`), y' by 1 ulp,
+  after 10,664 identical checks. Now the full deck with the GPU forced is identical to the GPU off (4 error sets).
+- **`KQUAD`/`KSEXT`/`FMULT` radiation** (`touschek1`, `touschek3`, which turn on `SYNCH_RAD` in every magnet).
+  `integrate_kick_multipole_ordn()` makes `dsFactor *= drift*kickFrac[step]` before `dp -= rad_coef*deltaFactor*F2*dsFactor`;
+  the device multiplied `(dsFactor*drift)*kickFrac[step]`. Equal only when `kickFrac` is 1 or a power of 2, so a
+  2-turn deck passed; at 500 turns `S6A:Q2` gave delta 1 ulp off after 182,917 identical checks. The device
+  multipole kernel now does `dsFactor*(drift*kickFrac[step])`.
+
+After the fixes, at zero tolerance: `latticeErrors6` (1 step) 769,278 checks; `touschek1` at its first scattering
+point, 500 turns, 3,961,401 checks, and at point 16, 7,922,036 checks; none differs. A new case with two `GKICKMAP`s
+(one radiating, negative `FACTOR`) and two `UKICKMAP`s (one radiating with `N_KICKS = PERIODS`, one
+`SINGLE_PERIOD_MAP`), kicks up to 5.6e-4 rad, 5,000 particles: all four pass, and the old verify binary stops at the
+first `GKICKMAP` (1 ulp), so the case catches the old order (`results/2026-12-02_item16/kickmap-case`). A `UKICKMAP`
+without `SYNCH_RAD` stays on the CPU when order-sensitive output is written (`gpuKickMapElementSupported()`), so the
+check of that map ran without `output`.
+
+The `uKickMap4`/`5` decks still differ from elegant in `.cen`, `.sig` and `.w1` only: their beam sums are on the device
+(all particles at one s, the known summation-order class), and with the sums on the CPU the first difference is a
+`CSBEND` with `ISR`, whose `pow(F2, 0.75)` is the device's (the libm class). With `ISR` off `uKickMap4` passes at zero
+tolerance (5,607 checks, including the radiating undulator map and radiating `CSBEND`/`KQUAD`/`KSEXT`).
+
+**`touschek1`/`touschek3` with gpu-Pelegant -np 2, forced** (2,488 s each), against CPU `-Og` Pelegant -np 2: `.bun`,
+`.mag`, `.tshis`, `.twi` identical; `.los` has the same 20 pages, rows and particles, and **1 row** differs (scattering
+point 16: x by 3.6e-12 m, 3.7e-10 relative), where 14 rows differed by up to 7e-5 relative in x before. At that point
+alone at -np 2 the GPU off is identical, the beam sums or `CSBEND` on the CPU change nothing, and the gpu-Pelegant
+verify build at zero tolerance stops at the thin `RFCA`: delta one ulp of gamma (about 11,850) over p0 apart. The
+cavity's `sin()` is the CPU's only with output, final or `WATCH` files ("The CPU's `sin` and `log` with output",
+above), and Touschek tracking (`touschekScatter.c`) calls `do_tracking()` with `INHIBIT_FILE_OUTPUT`, so the device's
+`sin()` is used, serial too. Under MPI each rank samples its own scattered particles; serial never hit a case where the
+device's `sin()` moves gamma by an ulp. With `ELEGANT_GPU_RFCA_REFERENCE_MATH=1` that point is identical to CPU
+Pelegant. This is the known libm class, not an ordering mistake, and it was left as is.
+
+Checks on challenger (`results/2026-12-02_item16`, `COMMANDS.md` there). The serial comparisons are against
+`gpu-elegant-sm_120` built from the same working copy with the three files as before (`before-src`):
+
+- **Routine list, forced** (424; 422 pass, `twoPlaneSteeringWithQuads`/`...QuadOffsets` rejected by SDDS as before):
+  420 identical; `ERL1` (radiating `KQUAD`s) moved in `run.sig`; `fmult2` differs only in the temporary path in its
+  error logs' headers. With the beam sums on the CPU, `ERL1` is now identical to the GPU off (before: `run.sig`
+  differed), and passes the verify build at zero tolerance (9,563 checks; the old one stops at `KQUAD Q5`).
+- **Feature set** (636, default mode): 628 identical; 8 moved, all with radiating multipoles or `UKICKMAP`s
+  (`magnet-fmult`, `-fmult-spin`, `-kquad-isr`, `-malign-exact-options`, `-malign-options`,
+  `-multipole-files-misalignment-radiation`, `-ukickmap-loss-compaction`, `-ukickmap-losses-file`). All 8 are now
+  identical to the GPU off; before, all 8 differed from it.
+- **gpu-Pelegant routine list** (261, -np 4, forced): all pass; against item 14's run 260 identical and `ERL2`'s
+  `run.sig` moved by 1 ulp. New GPU reference: `results/2026-12-02_item16/pel-routine-gpu`.
+
+Rebuilt: `gpu-elegant-sm_120`, gpu-Pelegant and both verify builds, then all seven `gpu-elegant-<sm>` and
+`gpu-Pelegant-<sm>` (`gpu-Pelegant-sm_120` gives the same Touschek outputs as gpu-Pelegant), and the plain
+`gpu-elegant` (its forced routine run = `gpu-elegant-sm_120`'s).
+
+## gpu-Pelegant: GPU by node-local rank, and the RF fiducial time from device values (December 2, 2026)
+
+Items 3 and 5 of `GPU-Testing/history/2026-12-02_gpu-pelegant-poster/ACTION-ITEMS.md` (preparing the Swing timing).
+
+**GPU by node-local rank.** Each rank took device `(myid - 1) % deviceCount` (a worker of a distributed beam) or
+`myid % deviceCount`, from its global rank, which is wrong when the ranks of a node aren't numbered from a multiple of
+the node's GPU count (several nodes with other placements). `gpu_mpi_set_node_local_rank()` (`gpu_stub.c`), called by
+every rank once right after `MPI_Comm_create()` in `elegant.c`, notes each rank's index among its node's ranks and
+among its node's workers (`MPI_Comm_split_type` with `MPI_COMM_TYPE_SHARED`); `gpuDefaultDevice()` uses them at the
+three places that chose a device (the status line, `gpuBaseInit()`, the tune program). On one node the devices are
+the same as before. `ELEGANT_GPU_DEVICE` still sets one device for every rank. Open MPI's default placement on Swing
+(rank 0 and 8 workers on the first node, 8 on the second) gave the right devices with the old formula too.
+
+**RF fiducial time.** With a distributed beam, a device rank called `findFiducialTime()` on a read-only copy of its
+whole beam once per cavity on the fiducial pass (290 `RFCW`s in the LCLS-II deck), since that routine makes
+collective calls. `gpuFiducialTimeFromDeviceValues()`, which serial gpu-elegant already used, now serves a
+distributed beam for the first-particle and mean modes: the device's per-particle times (9 bytes a particle to the
+host), then the routine's own calls in its order (`MPI_Bcast` from rank 1; the count's `MPI_Allreduce` and
+`KahanParallel()` of the Kahan sums). "Light" and momentum-maximum modes keep the CPU routine; the choice is made
+before any collective call. The verify build checks each rank's sum and count against the CPU loop over its own
+particles (no collective calls). LCLS-II, 20,000 particles, `-np 3`: every output identical to the binary before the
+change, 688 fiducial copies down to 2, all verify checks passed. At 1M particles with one worker it saves about 2 s
+of the first step.
+
+**What else costs time in gpu-Pelegant** (found while sizing, not fixed): with one worker the ring takes 1.3% longer
+a turn than gpu-elegant, but the LCLS-II deck (centroid and sigma at every element, 290 `RFCW`s) takes 20 s against
+13 s a step at 1M particles. The per-element beam sums account for about 4 s of that: their device kernels take the
+same time as serial's (6.4 s each way at 1M), so the rest is host or MPI time around the about 2,600 sums a step.
+About 3 s a step and about 9 s of the first step are not traced yet. Details:
+`GPU-Testing/results/2026-12-02_swing-scaling-prep/COMMANDS.md`.
+
+## gpu-Pelegant: one worker's overhead (December 3, 2026)
+
+Item 3 of `GPU-Testing/history/2026-12-02_gpu-pelegant-poster/ACTION-ITEMS.md`, the 7 s a step above. On Swing (job
+67749) gpu-Pelegant with one worker took 0.63x gpu-elegant's time on LCLS-II at 1M particles. On challenger
+(`cases/swing-scaling/lcls2-nowatch`, 1M) it was 70.4 s against 40.6 s. Two causes, both found by timing, both fixed
+on the GPU side only (`gpu_stub.c`, `gpu_ports_host.h`):
+
+**Momentum matching skips an unchanged beam under MPI too.** With `always_change_p0` the MPI branch of
+`gpu_do_match_energy()` copied this rank's momentum column to the host and made the one-thread Kahan sum on every call
+(3,181 calls in the first step, about 2.7 ms each at 1M particles), where serial gpu-elegant skips 2,608 of 3,198 (see
+"Momentum matching skips a beam it has already found matched"). The rank now keeps its sum and error term with the
+column snapshot and takes them again when its column is the same bit for bit (same count, same central momentum),
+and still makes the `MPI_Allreduce` and `KahanParallel()` calls: every rank's calls pair up and the average is the
+CPU's. First step 30.5 s to 21.9 s; every output identical (`ELEGANT_GPU_MATCH_ENERGY_SNAPSHOT=0` gives the old path,
+also identical).
+
+**The short-island estimate under MPI.** The rule that sends an island short by its elements to the device when
+its CPU cost for the beam exceeds the device's plus the copies (see "Short runs between CPU-only elements judged
+by cost") was built without MPI only, so one worker with 1M particles tracked 17 elements a step on the CPU (the
+CSBENDs and drifts next to the CPU-only bends; profile line `short GPU island CPU skips=17`) that gpu-elegant sends
+to the device (`sentToDeviceByCost=10`).
+Per element type a step: CSBEND 5.30 s against 2.67 s, DRIF 4.75 s against 1.34 s. `gpuSmallBeamElementCost()` and
+`gpuPortSmallBeamCost()` are now built with MPI too and the rule uses each rank's own particle count; each rank
+decides alone, as it already did from its own beam, and these elements make no collective calls. The small-beam
+threshold walk stays serial. `ELEGANT_GPU_SHORT_GPU_ISLAND_BY_COST=0` goes back to the count alone.
+
+Result on challenger: one worker 45.7 s against gpu-elegant's 40.3 s (1.13x, was 1.75x); steps 16.6/14.5/14.5 s
+against 14.7/12.8/12.7 s. What is left, about 1.75 s a step, is RFCW, CSBEND and MARK host time. Before the fix the
+second step of the no-WATCH deck differed from gpu-elegant in one particle's `t` by 1 ulp (island elements on the CPU
+against the device); now every page of `run.out` and `run.fin` is identical to gpu-elegant's.
+
+Profiling added (only with `ELEGANT_GPU_PROFILE_TIMING=1`): "element span TYPE calls=N seconds=S", the host wall
+time from one element's `setElementGpuData()` to the next by element type, the largest 12 of each tracking call;
+and "distributed beam sums ... first/centered/span", gpu-Pelegant's per-worker beam sums (at 1M: 1.15 + 1.08 s a
+step, the MPI calls between them about nothing, as serial's 2.14 s). Added later the same day, tracing the LCLS-II
+deck's first step: "momentum matching calls=N host wall total/compare/sum/mpi" (`gpu_do_match_energy()`: snapshot
+comparisons, CPU-order sums, and under MPI the count `MPI_Allreduce` with `KahanParallel()`) and "RF fiducial
+times calls=N host wall" (`gpu_findFiducialTime()`). At 1M on challenger gpu-elegant's first step spends 1.0 s on
+the 290 fiducial times and 0.22 s comparing the 2,608 unchanged beams that matching skips; outputs with the timers
+are identical to those without.
+
+Checks:
+- Routine gpu-Pelegant list (forced, `-np 4`): 261 pass; against item 16's reference 255 unchanged, 6 moved by
+  rounding (`bggexp5`, `uKickMap2`, `bunchComp1m`, `forwardThenBack1`, `ibsDrift1`, `ibsDrift2`; `.cen`/`.sig`/`.fin`,
+  and `bggexp5`'s particles at 4e-13 relative, its BGGEXP now on the device). With the estimate off the six are
+  identical to the reference. Against CPU `-Og` Pelegant all six are within rounding, as before.
+- Feature set under MPI (`-np 4`): 620 pass; against item 14's reference 613 unchanged, 7 within rounding (magnet
+  islands now on the device: `magnet-fmult*`, `magnet-kquad-isr`, `magnet-malign-*`,
+  `magnet-multipole-files-misalignment-radiation`), none flagged.
+- Serial gpu-elegant: its paths don't change (the cost functions now also built with MPI, profiling only on
+  request); LCLS-II 1M outputs identical before and after.
+- The verify build wasn't rerun: no device path is new, and its runs set `ELEGANT_GPU_AVOID_SHORT_GPU_ISLANDS=0`.
+
+Details: `GPU-Testing/results/2026-12-03_item3-overhead/COMMANDS.md`.
+
+## Committed without the CPU fixes, again (December 4, 2026)
+
+The GPU work since November 16 (gpu-Pelegant on by default for nearly every element type, its batched searches,
+the beam sums on the device, the GPU by node-local rank, one worker's overhead, the per-architecture gpu-Pelegant
+targets) was committed the same way, without the CPU changes that alter elegant's output, which still wait for
+approval: fixes 1 to 9 and 11 to 25 and the `CSBEND` drift formula (Part 4) of `elegant-CPU-bugs-and-fixes.md`.
+Every CPU file that differs from `HEAD` preprocesses, as the CPU builds see it (serial and MPI, no `HAVE_GPU`), to
+the same code as `HEAD`'s, except `compute_centroids.c` under MPI: the device beam sums of December 1 put its
+loops under `cpuSums`, which is 1 in CPU builds, and add a `memset` of `Sij_p` and `timeCoord = NULL`, which change
+no output (the sparse entries the `memset` touches are set to 0 after the reduction and never used). Files, scripts
+and logs: `/local/GPU-Testing/results/2026-12-04_gpu-commit`.
+
+The rules of November 16 (above) stay in the commit. Two more were needed, for gpu-Pelegant's device wakes under
+MPI (November 19), which make the collective calls of the fixed `track_through_wake()`, `track_through_trwake()`
+and `track_through_cwake()`: fix 19's `computeBunchTimeMeans_p()` and fix 22's sums of a worker with none of a
+bunch. Each is marked in the code; remove them with those fixes (the working copy doesn't have them):
+
+| Waits for | Rule | Where |
+| --- | --- | --- |
+| Fixes 19, 22 | With a distributed beam, `WAKE`, `TRWAKE` and `CWAKE` stay on the CPU | `gpu_mpi_one_bunch_on_device()` |
+| Fixes 19, 22 | With a distributed beam, an `RFCW` with a wake stays on the CPU | `gpuRfcwMpiUnsupported()` |
+
+Without them a rank on the CPU, one that has lost all its particles as in `mpi-rank-loses-all-wakes`, makes the
+committed routine's calls while the device ranks make the fixed routine's, and MPI stops ("Message truncated" in
+an Allreduce). `IMPEDANCE`, `ZLONGIT`, `ZTRANSVERSE`, the RF modes and `TFBPICKUP`/`TFBDRIVER` keep their device
+paths: their CPU routines are the same in both. The commit's `wake.c` and `trwake.c` also take, from a hunk of
+fixes 19 and 22, the `gpuOneBunch ? 0 :` argument of `index_bunch_assignments()`, so that a CPU rank skips the
+Allreduce calls the device ranks made in `gpu_mpi_one_bunch_on_device()`. Fix 25 (Pelegant's IBS exchange) is in
+code both programs share. With these rules gpu-Pelegant's wakes run on the CPU, so the commit's gpu-Pelegant is
+slower than the working copy's on decks with wakes (the LCLS-II deck's 290 `RFCW`s, for example).
+
+Fix 11 is left as in November ("differs only where the CPU stops"): since December 2 the device's RF fiducial
+search starts below every particle, so gpu-elegant completes the three `pmaximum` feature cases
+(`ramprf-pmaximum-first-highest`, `rf-pmaximum-fiducial-first-highest`,
+`rf-selected-pmaximum-fiducial-other-bunch-first`) where the committed elegant stops with "No available particle
+for RF cavity fiducialization".
+
+### Checks (`/local/GPU-Testing/results/2026-12-04_gpu-commit`)
+
+All programs built from the commit's tree (`git archive`) in rhel8-shell: elegant, Pelegant, `-Og` Pelegant,
+gpu-elegant and gpu-Pelegant compile without errors; the only new warning, `momentumBoundaryVerificationRequested`
+defined but not used in gpu-Pelegant's `momentumAperture.c`, is the working copy's too.
+
+- gpu-elegant against the commit's elegant. Feature set (632 cases that complete on both): 216 identical, 368
+  within the envelope, 48 flagged: November's four (`ftable-misaligned`, `ftable-quad-kicks`,
+  `scmult-zero-length`, `search-aperture-entrance-loss`) and 44 with a `CSBEND`, `CSRCSBEND` or `CSRDRIFT`; with
+  `CSBEND` and CSR on the CPU (the three switches above) the 44 are 4 identical and 40 within the envelope.
+  Routine list, forced (422 complete): 217 identical, 74 within the envelope, 131 flagged; the working copy's
+  gpu-elegant flags 107 of them against its own elegant (`results/2026-12-02_item16/routine-new` against
+  `results/2026-11-11_csbend-drift/cpu-660`); the other 28 all have bends, and with `CSBEND` on the CPU they are
+  21 identical and 7 within the envelope. Both stop on `slice-analysis-whole-beam` (fix 14) and on
+  `twoPlaneSteeringWithQuads` and `...QuadOffsets` (rejected by SDDS 6fb1066).
+- gpu-Pelegant against the commit's `-Og` Pelegant, `-np 4`. Routine list (261, forced): all complete; 109
+  identical, 60 within the envelope, 92 flagged; the working copy's flags 83 of them
+  (`results/2026-12-03_item3-overhead/pel-routine-gpu` against `results/2026-11-18_pelegant-routine/cpu-og`); the
+  other 10 have bends, and with `CSBEND` on the CPU none is flagged. Feature set under MPI (620): all complete; 216
+  identical, 361 within the envelope, 43 flagged; with `CSBEND` and CSR on the CPU three stay flagged,
+  `ftable-quad-kicks`, `magnet-ccbend-centroids` and `magnet-kquad-apcontour-isr`, all three flagged by the working
+  copy too.
+- Not repeated for the commit: the 660 elegantTestSet tests in default mode, the GPU suite and the verify build.

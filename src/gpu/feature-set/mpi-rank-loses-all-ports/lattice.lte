@@ -1,0 +1,25 @@
+! Under MPI one rank loses every particle before PFILTER (percentiles each pass, and a centered momentum
+! limit), CLEAN, EMITTANCE and SLICE; BUMPER and MBUMPER fire before it, on every rank. The beam is
+! mpi-rank-loses-all's: the RCOL C0 empties the first worker with -np 3 or 4 (two with -np 5), and that rank
+! tracks these elements on the CPU while the others use the device. The device ranks must make the CPU
+! routines' collective calls: the kickers' fiducial time over the workers, approximate_percentiles_p() and
+! the centered reference's sums, CLEAN's centroids, count and deviations over the workers, EMITTANCE's
+! particle count, and SLICE's sums (on a read-only host copy). In serial elegant it is an ordinary loss of
+! half the beam.
+D: DRIF,L=0.5
+K1: BUMPER,L=0.3,ANGLE=4e-4,WAVEFORM="../data/bumper_sine.sdds=t+A",TIME_OFFSET=-5e-10,PERIODIC=1
+MB: MBUMPER,L=0.2,STRENGTH=3,ORDER=1,N_KICKS=4,PERIODIC=1,WAVEFORM="waveform.sdds=t+A"
+Q1: KQUAD,L=0.2,K1=0.8,N_KICKS=8
+C0: RCOL,X_MAX=2e-3,Y_MAX=2e-3
+B1: CSBEND,L=0.5,ANGLE=0.05,N_KICKS=8
+Q2: KQUAD,L=0.2,K1=-0.8,N_KICKS=8
+PF1: PFILTER,LOWERFRACTION=0.02,UPPERFRACTION=0.03
+PF2: PFILTER,DELTALIMIT=2e-3,BEAMCENTERED=1
+CL: CLEAN,MODE="stdeviation",XLIMIT=2.5,TLIMIT=2.5,DELTALIMIT=3
+EM: EMITTANCE,EMITX=2e-9,EMITNY=1e-4
+! DS moves the times on the device just before SLICE, which must read them from a current host copy
+DS: DRIF,L=0.3
+SL: SLICE,FILENAME="%s.sa1",N_SLICES=9
+W1: WATCH,FILENAME="%s.w1",MODE="parameter"
+RF: RFCA,L=0.1,VOLT=1e6,FREQ=352e6,PHASE=90
+RING: LINE=(D,K1,MB,Q1,D,C0,D,B1,D,Q2,PF1,PF2,CL,EM,DS,SL,W1,D,RF)

@@ -624,8 +624,12 @@ void accumulate_beam_sums1(
   double Sij;
   long npCount = 0, npCount_total = 0;
   short *chosen = NULL;
+  /* cpuSums is 0 when this rank's share of the sums comes only from the device */
+  long cpuSums = 1;
 #  ifdef HAVE_GPU
   long restoreElementOnGpu = 0;
+  long deviceSums = 0, deviceCount = 0;
+  double deviceCentroidSum[7], deviceSpinSum[3], deviceMin[7], deviceMax[7], deviceMaxAbs[7], deviceSij[28];
 #  endif
   short sparse[7][7] = {
     {1, 1, 0, 0, 0, 1, 0},
@@ -659,13 +663,26 @@ void accumulate_beam_sums1(
 #    endif /* GPU_VERIFY */
       return;
     }
-    restoreElementOnGpu = getElementOnGpu();
-    coord = copyParticlesToCpuReadOnly("accumulate_beam_sums below CUDA reduction threshold");
+    if (gpu_distributed_beam_sums_enabled(sums, n_part, timeValue, tMin, tMax, startPID, endPID, flags)) {
+      /* This rank's share comes from the device; every rank still makes the MPI calls below */
+      deviceSums = 1;
+      gpu_distributed_beam_sums_first(n_part, p_central, deviceCentroidSum, &deviceCount, deviceSpinSum,
+                                      deviceMin, deviceMax, deviceMaxAbs);
+#    ifndef GPU_VERIFY
+      cpuSums = 0;
+#    endif
+    }
+    if (cpuSums) {
+      restoreElementOnGpu = getElementOnGpu();
+      coord = copyParticlesToCpuReadOnly(deviceSums ? "accumulate_beam_sums CUDA distributed sums check" :
+                                         "accumulate_beam_sums below CUDA reduction threshold");
+    }
   }
 #  endif   /* HAVE_GPU */
 
   double buffer[7], Sij_p[28], Sij_total[28], *pz = NULL;
   long offset = 0, index;
+  memset(Sij_p, 0, sizeof(Sij_p));
 #  ifdef USE_KAHAN
   double error_sum = 0.0, error_total = 0.0,
          **sumMatrixCen, **errorMatrixCen,
@@ -693,13 +710,16 @@ void accumulate_beam_sums1(
       active = 0;
   }
 
-  timeCoord = malloc(sizeof(double) * n_part);
-  if (!timeValue)
-    computeTimeCoordinatesOnly(timeCoord, p_central, coord, n_part);
-  else
-    memcpy(timeCoord, timeValue, sizeof(*timeCoord) * n_part);
+  timeCoord = NULL;
+  if (cpuSums) {
+    timeCoord = malloc(sizeof(double) * n_part);
+    if (!timeValue)
+      computeTimeCoordinatesOnly(timeCoord, p_central, coord, n_part);
+    else
+      memcpy(timeCoord, timeValue, sizeof(*timeCoord) * n_part);
 
-  chosen = malloc(sizeof(short) * n_part);
+    chosen = malloc(sizeof(short) * n_part);
+  }
 
   if (flags & BEAM_SUMS_EXACTEMIT) {
     pz = malloc(sizeof(double) * n_part);
@@ -709,18 +729,37 @@ void accumulate_beam_sums1(
 
   if (!sums->n_part)
     sums->p0 = p_central;
-  for (i_part = npCount = 0; i_part < n_part; i_part++) {
-    if (((startPID<0 && endPID<0) || (coord[i_part][6] >= startPID && coord[i_part][6] <= endPID)) &&
-        (tMin >= tMax || (timeCoord[i_part] >= tMin && timeCoord[i_part] <= tMax))) {
-      chosen[i_part] = 1;
-      npCount++;
-    } else
-      chosen[i_part] = 0;
+  npCount = 0;
+  if (cpuSums) {
+    for (i_part = 0; i_part < n_part; i_part++) {
+      if (((startPID<0 && endPID<0) || (coord[i_part][6] >= startPID && coord[i_part][6] <= endPID)) &&
+          (tMin >= tMax || (timeCoord[i_part] >= tMin && timeCoord[i_part] <= tMax))) {
+        chosen[i_part] = 1;
+        npCount++;
+      } else
+        chosen[i_part] = 0;
+    }
   }
+#  ifdef HAVE_GPU
+  else
+    npCount = deviceCount;
+#    ifdef GPU_VERIFY
+  if (deviceSums) {
+    double cpuCount = npCount, gpuCount = deviceCount;
+    gpu_verify_distributed_beam_sums("count", &cpuCount, &gpuCount, 1, 1, NULL);
+  }
+#    endif
+#  endif
   if (active) {
     if (!(flags & BEAM_SUMS_NOMINMAX) && !(flags & BEAM_SUMS_EXACTEMIT) && sums->beamSums2) {
+#  if defined(HAVE_GPU) && defined(GPU_VERIFY)
+      double extremesBefore[3][7];
+      memcpy(extremesBefore[0], sums->beamSums2->maxabs, sizeof(extremesBefore[0]));
+      memcpy(extremesBefore[1], sums->beamSums2->max, sizeof(extremesBefore[1]));
+      memcpy(extremesBefore[2], sums->beamSums2->min, sizeof(extremesBefore[2]));
+#  endif
       /* maximum amplitudes */
-      for (i = 0; i < 6; i++) {
+      for (i = 0; cpuSums && i < 6; i++) {
         if (i == 4)
           continue; /* done below */
         for (i_part = 0; i_part < n_part; i_part++) {
@@ -734,13 +773,53 @@ void accumulate_beam_sums1(
           }
         }
       }
+#  ifdef HAVE_GPU
+      if (deviceSums) {
+        /* The device's extremes merged as the CPU merges its particles' */
+        double merged[3][7];
+        for (i = 0; i < 7; i++) {
+          merged[0][i] = sums->beamSums2->maxabs[i];
+          merged[1][i] = sums->beamSums2->max[i];
+          merged[2][i] = sums->beamSums2->min[i];
+        }
+#    ifdef GPU_VERIFY
+        memcpy(merged, extremesBefore, sizeof(merged));
+#    endif
+        for (i = 0; i < 6; i++) {
+          if (i == 4)
+            continue; /* done below */
+          if (deviceMaxAbs[i] > merged[0][i])
+            merged[0][i] = deviceMaxAbs[i];
+          if (deviceMax[i] > merged[1][i])
+            merged[1][i] = deviceMax[i];
+          if (deviceMin[i] < merged[2][i])
+            merged[2][i] = deviceMin[i];
+        }
+#    ifdef GPU_VERIFY
+        gpu_verify_distributed_beam_sums("maxabs", sums->beamSums2->maxabs, merged[0], 6, 1, NULL);
+        gpu_verify_distributed_beam_sums("max", sums->beamSums2->max, merged[1], 6, 1, NULL);
+        gpu_verify_distributed_beam_sums("min", sums->beamSums2->min, merged[2], 6, 1, NULL);
+#    else
+        for (i = 0; i < 7; i++) {
+          sums->beamSums2->maxabs[i] = merged[0][i];
+          sums->beamSums2->max[i] = merged[1][i];
+          sums->beamSums2->min[i] = merged[2][i];
+        }
+#    endif
+      }
+#  endif
     }
     /* compute centroids for present beam and add in to existing centroid data */
     for (i = 0; i < 7; i++) {
 #  ifdef USE_KAHAN
       errorCen[i] = 0.0;
 #  endif
-      for (centroid[i] = i_part = 0; i_part < n_part; i_part++) {
+      centroid[i] = 0;
+#  ifdef HAVE_GPU
+      if (!cpuSums)
+        centroid[i] = deviceCentroidSum[i];
+#  endif
+      for (i_part = 0; cpuSums && i_part < n_part; i_part++) {
         if (chosen[i_part]) {
 #  ifndef USE_KAHAN
           if (flags & BEAM_SUMS_EXACTEMIT && (i == 1 || i == 3))
@@ -770,14 +849,23 @@ void accumulate_beam_sums1(
         }
       }
     }
-    if (spinCoordOffset) {    
+#  if defined(HAVE_GPU) && defined(GPU_VERIFY)
+    if (deviceSums)
+      gpu_verify_distributed_beam_sums("centroid sums", centroid, deviceCentroidSum, 7,
+                                       npCount ? 1.0 / npCount : 1, deviceMaxAbs);
+#  endif
+    if (spinCoordOffset) {
       /* compute spin centroids for present beam and add in to existing centroid data */
       for (i = 0; i < 3; i++) {
 #  ifdef USE_KAHAN
         errorSpinCen[i] = 0.0;
 #  endif
 	spinCentroid[i] = 0.0;
-        for (i_part = 0; i_part < n_part; i_part++) {
+#  ifdef HAVE_GPU
+        if (!cpuSums)
+          spinCentroid[i] = deviceSpinSum[i];
+#  endif
+        for (i_part = 0; cpuSums && i_part < n_part; i_part++) {
           if (chosen[i_part]) {
 #  ifndef USE_KAHAN
             spinCentroid[i] += coord[i_part][i+spinCoordOffset];
@@ -799,6 +887,14 @@ void accumulate_beam_sums1(
           }
         }
       }
+#  if defined(HAVE_GPU) && defined(GPU_VERIFY)
+      if (deviceSums)
+      {
+        static const double unitSpin[3] = {1, 1, 1};
+        gpu_verify_distributed_beam_sums("spin centroid sums", spinCentroid, deviceSpinSum, 3,
+                                         npCount ? 1.0 / npCount : 1, unitSpin);
+      }
+#  endif
     }
   } /* active */
 
@@ -874,11 +970,66 @@ void accumulate_beam_sums1(
   }
 
   if (active) {
-    for (i_part = 0; i_part < n_part; i_part++)
+    for (i_part = 0; cpuSums && i_part < n_part; i_part++)
       timeCoord[i_part] -= centroid[6];
     if (!(flags & BEAM_SUMS_NOMINMAX) && !(flags & BEAM_SUMS_EXACTEMIT) && sums->beamSums2) {
+#  ifdef HAVE_GPU
+      if (deviceSums) {
+        /* s and t about the whole beam's centroid; subtraction keeps the order, so the device's extremes
+           less the centroid are the CPU's */
+        double merged[3][7];
+        long k;
+        for (k = 0; k < 7; k++) {
+          merged[0][k] = sums->beamSums2->maxabs[k];
+          merged[1][k] = sums->beamSums2->max[k];
+          merged[2][k] = sums->beamSums2->min[k];
+        }
+        for (k = 4; k <= 6; k += 2) {
+          double minValue = deviceMin[k] - centroid[k];
+          double maxValue = deviceMax[k] - centroid[k];
+          double maxAbs = fmax(fabs(minValue), fabs(maxValue));
+          if (maxAbs > merged[0][k])
+            merged[0][k] = maxAbs;
+          if (maxValue > merged[1][k])
+            merged[1][k] = maxValue;
+          if (minValue < merged[2][k])
+            merged[2][k] = minValue;
+        }
+#    ifndef GPU_VERIFY
+        for (k = 0; k < 7; k++) {
+          sums->beamSums2->maxabs[k] = merged[0][k];
+          sums->beamSums2->max[k] = merged[1][k];
+          sums->beamSums2->min[k] = merged[2][k];
+        }
+#    else
+        {
+          /* The CPU merges below; compare after it */
+          double cpuMerged[3][7];
+          memcpy(cpuMerged[0], sums->beamSums2->maxabs, sizeof(cpuMerged[0]));
+          memcpy(cpuMerged[1], sums->beamSums2->max, sizeof(cpuMerged[1]));
+          memcpy(cpuMerged[2], sums->beamSums2->min, sizeof(cpuMerged[2]));
+          for (k = 4; k <= 6; k += 2) {
+            for (i_part = 0; i_part < n_part; i_part++) {
+              if (chosen[i_part]) {
+                value = k == 4 ? coord[i_part][k] - centroid[k] : timeCoord[i_part];
+                if (fabs(value) > cpuMerged[0][k])
+                  cpuMerged[0][k] = fabs(value);
+                if (value > cpuMerged[1][k])
+                  cpuMerged[1][k] = value;
+                if (value < cpuMerged[2][k])
+                  cpuMerged[2][k] = value;
+              }
+            }
+          }
+          gpu_verify_distributed_beam_sums("s and t maxabs", cpuMerged[0], merged[0], 7, 1, NULL);
+          gpu_verify_distributed_beam_sums("s and t max", cpuMerged[1], merged[1], 7, 1, NULL);
+          gpu_verify_distributed_beam_sums("s and t min", cpuMerged[2], merged[2], 7, 1, NULL);
+        }
+#    endif
+      }
+#  endif
       i = 4;
-      for (i_part = 0; i_part < n_part; i_part++) {
+      for (i_part = 0; cpuSums && i_part < n_part; i_part++) {
         if (chosen[i_part]) {
           if ((value = fabs(coord[i_part][i] - centroid[i])) > sums->beamSums2->maxabs[i])
             sums->beamSums2->maxabs[i] = value;
@@ -889,7 +1040,7 @@ void accumulate_beam_sums1(
         }
       }
       i = 6; /* time coordinate */
-      for (i_part = 0; i_part < n_part; i_part++) {
+      for (i_part = 0; cpuSums && i_part < n_part; i_part++) {
         if (chosen[i_part]) {
           if ((value = fabs(timeCoord[i_part])) > sums->beamSums2->maxabs[i])
             sums->beamSums2->maxabs[i] = value;
@@ -921,6 +1072,10 @@ void accumulate_beam_sums1(
   if (sums->beamSums2) {
     /* compute Sigma[i][j] for present beam and add to existing data */
     if (active) {
+#  ifdef HAVE_GPU
+      if (deviceSums)
+        gpu_distributed_beam_sums_centered(n_part, p_central, centroid, flags, deviceSij);
+#  endif
       for (i = 0; i < 7; i++) {
 
         /* if ((parallelStatus==trueParallel) && distributedBeam)  */
@@ -949,7 +1104,11 @@ void accumulate_beam_sums1(
 #  ifdef USE_KAHAN
               errorSig[index] = 0.0;
 #  endif
-              for (i_part = 0; i_part < n_part; i_part++) {
+#  ifdef HAVE_GPU
+              if (!cpuSums)
+                Sij_p[index] = deviceSij[index];
+#  endif
+              for (i_part = 0; cpuSums && i_part < n_part; i_part++) {
                 if (chosen[i_part]) {
                   b = ((i < 6 ? ((flags & BEAM_SUMS_EXACTEMIT) && (i == 1 || i == 3) ? pz[i_part] : 1) * coord[i_part][i] - centroid[i] : timeCoord[i_part])) *
                       ((j < 6 ? ((flags & BEAM_SUMS_EXACTEMIT) && (j == 1 || j == 3) ? pz[i_part] : 1) * coord[i_part][j] - centroid[j] : timeCoord[i_part]));
@@ -1010,6 +1169,20 @@ void accumulate_beam_sums1(
           }
         }
       }
+#  if defined(HAVE_GPU) && defined(GPU_VERIFY)
+      if (deviceSums) {
+        /* Each product's size: the largest distances from the centroid */
+        double distance[7], productScale[28];
+        long k, l, m;
+        for (k = 0; k < 7; k++)
+          distance[k] = fmax(fabs(deviceMin[k] - centroid[k]), fabs(deviceMax[k] - centroid[k]));
+        for (k = m = 0; k < 7; k++)
+          for (l = k; l < 7; l++, m++)
+            productScale[m] = distance[k] * distance[l];
+        gpu_verify_distributed_beam_sums("centered product sums", Sij_p, deviceSij, 28,
+                                         npCount ? 1.0 / npCount : 1, productScale);
+      }
+#  endif
     }
 
     if (distributedBeam) {

@@ -1627,6 +1627,16 @@ long do_tracking(
                     if (motionLeft >= 0) {
                       nLeft = motionLeft;
 #  ifdef GPU_VERIFY
+#    if USE_MPI
+                      if (distributedBeam) {
+                        /* gpu_track_motion() made motion()'s collective calls and matched the momentum; the
+                         * CPU's motion() would make them again on this rank only, so it isn't run here, and
+                         * the host takes the device's result for the checks that follow */
+                        coord = forceParticlesToCpu("verify: motion() tracked on the device under MPI");
+                        free(motionElementBefore);
+                        break;
+                      }
+#    endif
                       motionGpuTracked = 1;
                       motionGpuChangeP0 = motionChangeP0;
                       memcpy(eptr->p_elem, motionElementBefore, entity_description[eptr->type].structure_size);
@@ -2875,6 +2885,14 @@ long do_tracking(
                     if (gpu_track_lsrmdltr(nToTrack, eptr->p_elem, *P_central)) {
                       nLeft = nToTrack;
 #  ifdef GPU_VERIFY
+#    if USE_MPI
+                      /* the device path made findFiducialTime()'s and motion()'s collective calls; the CPU's
+                       * motion() would make them again on this rank only */
+                      if (distributedBeam) {
+                        coord = forceParticlesToCpu("verify: LSRMDLTR tracked on the device under MPI");
+                        break;
+                      }
+#    endif
                       startCpuTimer();
                       lsrmdltrGpuTracked = 1;
 #  else
@@ -4310,6 +4328,13 @@ long do_tracking(
           startGpuTimer();
           gpu_center_beam(center, np, iPass, p0);
 #  ifdef GPU_VERIFY
+#    if USE_MPI
+          if (distributedBeam) {
+            /* the CPU would repeat the collective calls on this rank only */
+            forceParticlesToCpu("verify: CENTER made on the device under MPI");
+            return;
+          }
+#    endif
           startCpuTimer();
           center_beam(part, center, np, iPass, p0);
           compareGpuCpu(np, "center_beam");
@@ -5140,7 +5165,13 @@ long do_tracking(
             gpu_matr_element_tracking(M, matr, np, z);
 #  ifdef GPU_VERIFY
             startCpuTimer();
-            if (firstCall) {
+            if (firstCall
+#    if USE_MPI
+                /* under MPI the CPU would repeat the workers' sums on this rank only, so it reuses the
+                 * device's reference time */
+                && !distributedBeam
+#    endif
+            ) {
               /* The CPU finds its own reference time, rather than reusing the device's */
               double gpuSReference = matr->sReference;
               matr->fiducialSeen = 0;
@@ -5211,7 +5242,13 @@ long do_tracking(
             gpu_ematrix_element_tracking(M, matr, np, z, P_central);
 #  ifdef GPU_VERIFY
             startCpuTimer();
-            if (firstCall) {
+            if (firstCall
+#    if USE_MPI
+                /* under MPI the CPU would repeat the workers' sums on this rank only, so it reuses the
+                 * device's reference time */
+                && !distributedBeam
+#    endif
+            ) {
               /* The CPU finds its own reference time, rather than reusing the device's */
               double gpuSReference = matr->sReference;
               matr->fiducialSeen = 0;

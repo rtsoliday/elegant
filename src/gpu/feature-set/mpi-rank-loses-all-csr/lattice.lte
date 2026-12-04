@@ -1,0 +1,15 @@
+CHG: CHARGE,TOTAL=1.0e-9
+D: DRIF,L=0.5
+Q1: KQUAD,L=0.2,K1=0.8,N_KICKS=8
+C0: RCOL,X_MAX=2e-3,Y_MAX=2e-3
+DN0: CSRDRIFT,L=0.1,N_KICKS=2,USE_STUPAKOV=1,CSR=1
+BC: CSRCSBEND,L=0.4,ANGLE=0.04,N_SLICES=4,INTEGRATION_ORDER=4,BINS=600,SG_HALFWIDTH=1,SG_ORDER=1,CSR=1,OUTPUT_FILE="%s.csr",OUTPUT_LAST_WAKE_ONLY=1
+CS: CSRDRIFT,L=0.3,N_KICKS=3,USE_STUPAKOV=1,CSR=1
+BD: CSRCSBEND,L=0.4,ANGLE=-0.04,N_SLICES=4,INTEGRATION_ORDER=4,BINS=600,SG_HALFWIDTH=1,SG_ORDER=1,CSR=1
+CS2: CSRDRIFT,L=0.2,N_KICKS=2,USE_STUPAKOV=1,CSR=1
+DL: CSRDRIFT,L=0.2,N_KICKS=1,CSR=0,LINEARIZE=1
+Q2: KQUAD,L=0.2,K1=-0.8,N_KICKS=8
+W1: WATCH,FILENAME="%s.w1",MODE="parameter"
+RF: RFCA,L=0.1,VOLT=1e6,FREQ=352e6,PHASE=90
+RING: LINE=(CHG,D,Q1,D,C0,DN0,BC,CS,D,BD,CS2,DL,Q2,W1,D,RF)
+! Under MPI one rank loses every particle before the CSR elements. The beam is mpi-rank-loses-all's: the RCOL C0 empties the first worker with -np 3 or 4 (two with -np 5), and that rank tracks the CSR elements on the CPU while the others use the device. CSRCSBEND's device histogram must make prepareParticleCoordinateHistogram()'s find_global_min_max() over all ranks, then the CPU's "all binned" MPI_LAND, binned count and histogram sums; its end-of-bend CSRDRIFT preparation (range, sums, rms_emittance_p()) can't be skipped on a device rank. Every CSRDRIFT sums the particle count over all ranks: here the Stupakov model with a wake (CS, CS2, and DN0 on the second pass), with its own range and sums each kick, or none (DN0 on the first pass, DL with CSR=0). mpi-rank-loses-all-csr-plain has the plain model: Pelegant's master can't mix models in one line (logged CPU bug). In serial elegant it is an ordinary loss of half the beam.

@@ -1229,7 +1229,15 @@ typedef struct GPU_KICKMAP_DATA {
   double ymin;
   double dxg;
   double dyg;
-  double kickScale;
+  /* Kick factors kept apart so the device multiplies them in the CPU's order:
+   * KICKMAP factor/((1 + delta)*kickSign*nKicks) (trackKickMap()), UKICKMAP
+   * factor*sqr(fieldFactor/H)[/nKicks]*kickSign with H = pRef*(1 + delta)/eomc
+   * (trackUndulatorKickMap()) */
+  double factor;
+  double fieldFactor;
+  double eomc;
+  double kickSign;
+  int singlePeriodMap;
   double pRef;
   double radCoef;
   double radiationKick;
@@ -1252,6 +1260,11 @@ long gpuOmpTrackingEnabled(long particles);
 long gpuOmpTrackingScopeActive(void);
 GPU_OMP_TRACKING_WORKSPACE *gpuGetOmpTrackingWorkspace(long particles);
 long gpuCompactParticlesInCpuOrder(double **particle, long particles, unsigned char *survived);
+#if USE_MPI
+/* Notes each rank's index on its node, for the default device choice; every rank calls it once, right after
+ * MPI_Init (it makes collective calls) */
+void gpu_mpi_set_node_local_rank(void);
+#endif
 void gpuBaseInit(double **coord, long nOriginal, double **accepted, double **lostPart,
                  long isMaster, long lossOutputNeeded,
                  long orderSensitiveOutputNeeded, long reductionOutputNeeded,

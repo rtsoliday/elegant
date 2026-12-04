@@ -95,6 +95,8 @@ DEPENDENCY_PATTERN = re.compile(rb"\.\./([A-Za-z0-9_.-]+)")
 CSH_SHEBANG_PATTERN = re.compile(r"^#!\s*\S*/(?:t?csh)(?:\s|$)")
 SCRIPT_TEMP_PATTERN = re.compile(r"^tmp\d+\.\d+\.(?:in|out)$")
 LOCAL_FINGERPRINT_EXCLUDED_FILES = {"README.md"}
+# The groups of a local suite's "mpi" section, used when a run has a launcher (Pelegant)
+MPI_SUITE_SETTINGS = ("excluded_tests", "gpu_activity_exempt_tests")
 EXTRA_DECK_SEPARATOR = "__"
 SDDS_FLOAT_TYPES = {"float", "double", "longdouble"}
 SDDS_VALUE_OPTIONS = {
@@ -436,7 +438,46 @@ def local_suite_configuration(test_set: Path) -> dict[str, Any]:
             raise RegressionError(
                 f"suite {setting} must be a list of strings: {configuration_path}"
             )
+    # Settings for runs with a launcher (Pelegant): groups of test names or patterns, each with its reason.
+    mpi = configuration.get("mpi", {})
+    if not isinstance(mpi, dict) or set(mpi) - {"description", *MPI_SUITE_SETTINGS}:
+        raise RegressionError(
+            "suite mpi must be an object with only description, "
+            f"{' and '.join(MPI_SUITE_SETTINGS)}: {configuration_path}"
+        )
+    for setting in MPI_SUITE_SETTINGS:
+        groups = mpi.get(setting, [])
+        if not isinstance(groups, list) or any(
+            not isinstance(group, dict)
+            or set(group) != {"reason", "tests"}
+            or not isinstance(group["reason"], str)
+            or not group["reason"]
+            or not isinstance(group["tests"], list)
+            or not group["tests"]
+            or any(not isinstance(test, str) or not test for test in group["tests"])
+            for group in groups
+        ):
+            raise RegressionError(
+                f"suite mpi {setting} must be a list of {{reason, tests}} groups: {configuration_path}"
+            )
     return configuration
+
+
+def suite_mpi_reasons(suite: Any, setting: str) -> dict[str, str]:
+    """A local suite's MPI patterns for one setting, each with its reason."""
+    mpi = suite.get("mpi", {}) if isinstance(suite, dict) else {}
+    return {test: group["reason"] for group in mpi.get(setting, []) for test in group["tests"]}
+
+
+def matching_reason(name: str, reasons: dict[str, str]) -> str | None:
+    return next(
+        (reason for pattern, reason in reasons.items() if fnmatch.fnmatchcase(name, pattern)),
+        None,
+    )
+
+
+def run_uses_launcher(manifest: dict[str, Any]) -> bool:
+    return bool((manifest.get("run_options") or {}).get("launcher"))
 
 
 def test_set_metadata(test_set: Path) -> dict[str, Any]:
@@ -668,7 +709,7 @@ def discover_extra_decks(test_set: Path, exclusions: Iterable[str]) -> list[str]
 
 def select_tests(
     test_set: Path, requested: list[str], *, include_excluded: bool = False,
-    reference_directory: str = "reference",
+    reference_directory: str = "reference", extra_exclusions: dict[str, str] | None = None,
 ) -> tuple[list[str], list[str]]:
     if requested:
         names = sorted(set(requested))
@@ -705,7 +746,10 @@ def select_tests(
     excluded = (
         []
         if include_excluded
-        else sorted(set(names).intersection(DEFAULT_EXCLUDED_TESTS))
+        else sorted(
+            name for name in names
+            if name in DEFAULT_EXCLUDED_TESTS or matching_reason(name, extra_exclusions or {})
+        )
     )
     selected = sorted(set(names).difference(excluded))
     if not selected:
@@ -1662,9 +1706,12 @@ def baseline_command(args: argparse.Namespace) -> int:
     if args.correctness_only:
         warmup_runs, repetitions, extend_noisy_samples = 0, 1, False
     executable = resolve_executable(args.elegant)
+    mpi_exclusions = (
+        suite_mpi_reasons(source_metadata.get("suite"), "excluded_tests") if args.launcher else {}
+    )
     names, excluded = select_tests(
         test_set, args.tests, include_excluded=args.include_excluded,
-        reference_directory=args.reference_directory,
+        reference_directory=args.reference_directory, extra_exclusions=mpi_exclusions,
     )
     if args.include_extra_decks:
         if not args.correctness_only:
@@ -1687,7 +1734,10 @@ def baseline_command(args: argparse.Namespace) -> int:
     if excluded:
         print(f"Skipping {len(excluded)} known-problem tests:", flush=True)
         for name in excluded:
-            print(f"  {name}: {DEFAULT_EXCLUDED_TESTS[name]}", flush=True)
+            reason = DEFAULT_EXCLUDED_TESTS.get(name) or (
+                "under MPI, " + matching_reason(name, mpi_exclusions)
+            )
+            print(f"  {name}: {reason}", flush=True)
     print(
         f"Creating baseline for {len(names)} tests from "
         f"{test_set_description(source_metadata)} with {executable}; "
@@ -1751,6 +1801,7 @@ def baseline_command(args: argparse.Namespace) -> int:
         "default_ignored_sdds_parameters": list(DEFAULT_IGNORED_PARAMETERS),
         "default_ignored_sdds_columns": list(DEFAULT_IGNORED_COLUMNS),
         "default_excluded_tests": DEFAULT_EXCLUDED_TESTS,
+        "mpi_excluded_tests": mpi_exclusions,
         "excluded_tests": excluded,
         "timed_out_tests": timed_out,
         "tests": results,
@@ -2593,11 +2644,28 @@ def performance_policy(
     return enabled, minimum_speedup, require_gpu_activity
 
 
-def gpu_activity_exempt(baseline_manifest: dict[str, Any], name: str) -> bool:
+def gpu_activity_exempt(
+    baseline_manifest: dict[str, Any], name: str,
+    candidate_manifest: dict[str, Any] | None = None,
+) -> bool:
     test_set = baseline_manifest.get("test_set", {})
     suite = test_set.get("suite", {}) if isinstance(test_set, dict) else {}
     patterns = suite.get("gpu_activity_exempt_tests", []) if isinstance(suite, dict) else []
-    return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+    if any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns):
+        return True
+    return gpu_activity_mpi_exemption(baseline_manifest, name, candidate_manifest) is not None
+
+
+def gpu_activity_mpi_exemption(
+    baseline_manifest: dict[str, Any], name: str,
+    candidate_manifest: dict[str, Any] | None,
+) -> str | None:
+    """The suite's reason a test may run without CUDA activity under MPI, when the candidate used a launcher."""
+    if candidate_manifest is None or not run_uses_launcher(candidate_manifest):
+        return None
+    test_set = baseline_manifest.get("test_set", {})
+    suite = test_set.get("suite", {}) if isinstance(test_set, dict) else {}
+    return matching_reason(name, suite_mpi_reasons(suite, "gpu_activity_exempt_tests"))
 
 
 def gpu_noise_policy(
@@ -2707,7 +2775,7 @@ def assess_runtime_performance(
         if (
             require_gpu_activity
             and gpu_elements <= 0
-            and not gpu_activity_exempt(baseline_manifest, name)
+            and not gpu_activity_exempt(baseline_manifest, name, candidate_manifest)
         ):
             reasons.append("candidate log did not report any GPU-tracked elements")
         rows.append(
@@ -3134,7 +3202,7 @@ def compare_existing_command(args: argparse.Namespace) -> int:
                 if (item.get("gpu_usage") or {}).get("total_elements", 0) <= 0
             ]
             exempt_activity = [
-                name for name in inactive if gpu_activity_exempt(baseline, name)
+                name for name in inactive if gpu_activity_exempt(baseline, name, candidate)
             ]
             missing_activity = [name for name in inactive if name not in exempt_activity]
             if missing_activity:
@@ -3143,9 +3211,20 @@ def compare_existing_command(args: argparse.Namespace) -> int:
                 report.append("CUDA activity confirmed in every other candidate test.")
             else:
                 report.append("CUDA activity confirmed in every candidate test.")
-            if exempt_activity:
-                # An exemption keeps the exit status clean, not the limitation hidden.
-                report.append("No CUDA activity, exempt by suite: " + ", ".join(exempt_activity))
+            # An exemption keeps the exit status clean, not the limitation hidden.
+            mpi_exempt: dict[str, list[str]] = {}
+            for name in exempt_activity:
+                if not gpu_activity_exempt(baseline, name):
+                    reason = gpu_activity_mpi_exemption(baseline, name, candidate)
+                    mpi_exempt.setdefault(reason, []).append(name)
+            suite_exempt = [name for name in exempt_activity if gpu_activity_exempt(baseline, name)]
+            if suite_exempt:
+                report.append("No CUDA activity, exempt by suite: " + ", ".join(suite_exempt))
+            for reason, names_for_reason in mpi_exempt.items():
+                report.append(
+                    f"No CUDA activity under MPI, exempt by suite because {reason}: "
+                    + ", ".join(names_for_reason)
+                )
     performance = None
     if performance_enabled:
         performance = assess_runtime_performance(

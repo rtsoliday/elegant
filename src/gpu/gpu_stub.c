@@ -539,6 +539,16 @@ extern int gpuCudaBeamSums2(void *coord, long nParticles, int stride,
                             GPU_BEAM_SUM_DATA *centeredResult,
                             void *deviceScratch, unsigned int productMask,
                             float *milliseconds);
+extern int gpuCudaBeamSumsFirstPass(void *coord, long nParticles, int stride,
+                                    double pCentral, double cMks,
+                                    GPU_BEAM_SUM_DATA *result,
+                                    void *deviceScratch, float *milliseconds);
+extern int gpuCudaBeamSumsCenteredPass(void *coord, long nParticles, int stride,
+                                       double pCentral, double cMks,
+                                       const double *centroid,
+                                       unsigned int productMask,
+                                       GPU_BEAM_SUM_DATA *centeredResult,
+                                       void *deviceScratch, float *milliseconds);
 extern int gpuCudaHistogramRanges(
   void *coord, long nParticles, int stride, double pCentral, double cMks,
   int64_t startPID, int64_t endPID, unsigned int coordinateMask,
@@ -1079,6 +1089,12 @@ static long gpuMatchEnergyDeltaCapacity = 0;
 static long gpuMatchEnergyMatchedValid = 0;
 static long gpuMatchEnergyMatchedParticles = 0;
 static double gpuMatchEnergyMatchedP = 0;
+/* gpu-Pelegant: this rank's Kahan sum of those momenta and its error term, valid with the snapshot */
+static long gpuMatchEnergyMatchedSumValid = 0;
+#if USE_MPI
+static double gpuMatchEnergyMatchedSum = 0;
+static double gpuMatchEnergyMatchedError = 0;
+#endif
 static GPU_BUNCH_RANGE_CACHE gpuBunchRangeCache;
 typedef struct GPU_POLYNOMIAL_SERIES_CACHE {
   POLYNOMIALSERIES *owner;
@@ -1202,6 +1218,10 @@ static long gpuEnableFtrfmode = 0;
 static long gpuRfmodeMinParticles = 8192;
 static long gpuEnableTfeedback = 0;
 static long gpuSingleBunchBeam = 1;
+#if USE_MPI
+/* gpu-Pelegant: whether the whole beam, over all ranks, is one bunch (gpuSetBunchAssignments()) */
+static long gpuSingleBunchBeamGlobal = 1;
+#endif
 static long gpuAfterElementAperture = 0;
 static long gpuTfeedbackMinParticles = 64;
 /* The smallest particle-count threshold of any element path, and of the paths that use only the
@@ -1230,10 +1250,13 @@ static long gpuShortGpuIslandByCostCount = 0;
 static long gpuMatrixDriftMinParticlesExplicit = 0;
 static long gpuHelperMinParticlesExplicit = 0;
 static long gpuMatchEnergyCpuOrderSetting = -1;
+/* gpu-Pelegant: ELEGANT_GPU_MATCH_ENERGY_MPI_ON_CPU=1 sends momentum matching to do_match_energy() on the host */
+static long gpuMatchEnergyMpiOnCpu = 0;
 static long gpuMagnetMinParticlesExplicit = 0;
 static long gpuWakeMinParticlesExplicit = 0;
 static long gpuOutputDriftReductionMinParticlesExplicit = 0;
 static long gpuEnableOutputBeamSums = 1;
+static long gpuEnableDistributedBeamSums = 1;
 static long unsupportedReported = 0;
 static double gpuWallStart = 0;
 static double gpuPendingExactDriftLength = 0;
@@ -1296,9 +1319,7 @@ static void gpuRfcwApplyCoordinateOffset(long np, int index, double value,
 static long gpuPassiveElementSupported(ELEMENT_LIST *eptr, long nParticles);
 static long gpuElementEligible(ELEMENT_LIST *eptr, long nParticles);
 static long gpuShouldUseCpuForShortGpuIsland(ELEMENT_LIST *eptr, long nParticles);
-#if !USE_MPI
 static long gpuSmallBeamElementCost(ELEMENT_LIST *eptr, long sums, double *cpuNs, double *deviceUs);
-#endif
 static void gpuFlushPendingExactDrift(const char *reason);
 static long gpuCsrCsbendDeviceEntrySupported(ELEMENT_LIST *eptr, long nParticles);
 static long gpuMultipoleElementSupported(ELEMENT_LIST *eptr);
@@ -1335,15 +1356,35 @@ static void gpuPortDescribeSettings(void);
 /* Set by those types when a survivor's x or y may no longer be finite, which limit_amplitudes() removes */
 static long gpuPortInvalidPending = 0;
 static long gpuPortInvalidSurvivors(void);
-#if !USE_MPI
 static void gpuPortSmallBeamCost(ELEMENT_LIST *eptr, double *cpuNs, double *deviceUs);
-#endif
 
 static double wallSeconds(void) {
   struct timeval tv;
   gettimeofday(&tv, NULL);
   return tv.tv_sec + tv.tv_usec / 1000000.0;
 }
+
+/* gpu-Pelegant's distributed beam sums with ELEGANT_GPU_PROFILE_TIMING: host wall time of the first and the
+ * centered pass, and of the whole span from the first pass's start to the centered pass's end (the MPI calls
+ * between them included), printed with the activity summary */
+static double gpuDistributedSumsFirstSeconds = 0, gpuDistributedSumsCenteredSeconds = 0;
+static double gpuDistributedSumsSpanSeconds = 0, gpuDistributedSumsSpanStart = 0;
+static unsigned long gpuDistributedSumsTimedCalls = 0;
+/* ELEGANT_GPU_PROFILE_TIMING: host wall time from one element's setElementGpuData() to the next, by element
+ * type (the element, its beam sums and any MPI waits after it), for one tracking call */
+static double gpuElementSpanSeconds[N_TYPES], gpuElementSpanStart = 0;
+static unsigned long gpuElementSpanCalls[N_TYPES];
+static long gpuElementSpanType = -1;
+/* ELEGANT_GPU_PROFILE_TIMING: host wall time of momentum matching on the device (gpu_do_match_energy()), in
+ * all and in its parts: the snapshot comparisons, the CPU-order sums, and under MPI the count Allreduce and
+ * KahanParallel() */
+static double gpuMatchEnergyTotalSeconds = 0, gpuMatchEnergyCompareSeconds = 0;
+static double gpuMatchEnergySumSeconds = 0, gpuMatchEnergyMpiSeconds = 0;
+static unsigned long gpuMatchEnergyTimedCalls = 0;
+/* ELEGANT_GPU_PROFILE_TIMING: host wall time of RF fiducial times on the device path (gpu_findFiducialTime()),
+ * under MPI with findFiducialTime()'s collective calls */
+static double gpuFiducialTimeSeconds = 0;
+static unsigned long gpuFiducialTimeTimedCalls = 0;
 
 static void gpuRecordWallSeconds(void) {
   double now;
@@ -1629,6 +1670,47 @@ static long gpuIsrReferenceMathEnabled(long defaultSetting) {
   return defaultSetting;
 }
 
+#if USE_MPI
+/* Each rank's place on its node, set once by gpu_mpi_set_node_local_rank() right after MPI_Init (every
+ * rank calls it there): its index among the node's ranks and among the node's worker ranks (rank 0, the
+ * master, is no worker).  -1 until then. */
+static int gpuNodeLocalRank = -1;
+static int gpuNodeLocalWorker = -1;
+
+void gpu_mpi_set_node_local_rank(void) {
+  MPI_Comm nodeComm, nodeWorkerComm;
+  int localRank = -1, localWorker = -1;
+
+  if (MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, myid, MPI_INFO_NULL, &nodeComm) != MPI_SUCCESS)
+    return;
+  MPI_Comm_rank(nodeComm, &localRank);
+  if (MPI_Comm_split(nodeComm, myid == 0 ? 0 : 1, myid, &nodeWorkerComm) == MPI_SUCCESS) {
+    MPI_Comm_rank(nodeWorkerComm, &localWorker);
+    MPI_Comm_free(&nodeWorkerComm);
+  }
+  MPI_Comm_free(&nodeComm);
+  gpuNodeLocalRank = localRank;
+  gpuNodeLocalWorker = myid == 0 ? -1 : localWorker;
+}
+#endif
+
+/* The device a rank uses when ELEGANT_GPU_DEVICE isn't set.  Under MPI each worker of a distributed beam
+ * takes the next device of its own node (its index among the node's workers), and any other rank its
+ * index among the node's ranks, so the workers of every node spread over that node's GPUs.  On one node
+ * these are (myid - 1) and myid, the global choice used before, which stays as the fallback. */
+static long gpuDefaultDevice(int deviceCount) {
+  if (deviceCount <= 0)
+    return 0;
+#if USE_MPI
+  if (n_processors > 1) {
+    if (isSlave && distributedBeam)
+      return (gpuNodeLocalWorker >= 0 ? gpuNodeLocalWorker : myid - 1) % deviceCount;
+    return (gpuNodeLocalRank >= 0 ? gpuNodeLocalRank : myid) % deviceCount;
+  }
+#endif
+  return 0;
+}
+
 void gpuDescribeUsageSettings(char *buffer, unsigned long bufferSize) {
   const char *modeEnv = getenv("ELEGANT_GPU_MODE");
   const char *minParticlesEnv = getenv("ELEGANT_GPU_MIN_PARTICLES");
@@ -1677,19 +1759,10 @@ void gpuDescribeUsageSettings(char *buffer, unsigned long bufferSize) {
                  gpuCudaRuntimeGetErrorString(status));
     } else {
       long activeDevice;
-      if (gpuEnvSet("ELEGANT_GPU_DEVICE")) {
+      if (gpuEnvSet("ELEGANT_GPU_DEVICE"))
         activeDevice = gpuEnvLong("ELEGANT_GPU_DEVICE", 0);
-      } else {
-        activeDevice = 0;
-#if USE_MPI
-        if (n_processors > 1) {
-          if (isSlave && distributedBeam)
-            activeDevice = (myid - 1) % deviceCount;
-          else
-            activeDevice = myid % deviceCount;
-        }
-#endif
-      }
+      else
+        activeDevice = gpuDefaultDevice(deviceCount);
       if (activeDevice < 0 || activeDevice >= deviceCount) {
         if (strcmp(mode, "required") == 0)
           snprintf(statusBuffer, sizeof(statusBuffer),
@@ -1972,14 +2045,9 @@ static long gpuHelperMatchesCpu(ELEMENT_LIST *eptr) {
 
   switch (eptr->type) {
   case T_CENTER:
-    /* gpu_center_beam(): each mean from one column copied to the host, in particle order.  Not in
-     * gpu-Pelegant: center_beam()'s sums, and computeTimeCoordinates() even with a stored offset, are
-     * collective there, and the master stays on the CPU. */
-#if USE_MPI
-    return 0;
-#else
+    /* gpu_center_beam(): each mean from one column copied to the host, in particle order; in gpu-Pelegant
+     * with center_beam()'s and computeTimeCoordinates()'s collective calls */
     return gpuEnableCenter && eptr->p_elem != NULL && KahanPlus;
-#endif
   case T_RAMPP:
     return eptr->p_elem != NULL;
   case T_MALIGN:
@@ -1997,11 +2065,8 @@ static long gpuHelperMatchesCpu(ELEMENT_LIST *eptr) {
 static long gpuHelperElementSupported(ELEMENT_LIST *eptr) {
   if (!eptr)
     return 0;
-#if USE_MPI
-  /* With a distributed beam, these averages are over all the workers on the CPU */
-  if (distributedBeam && gpuHelperElementNeedsReduction(eptr))
-    return 0;
-#endif
+  /* gpu-Pelegant (November 19, 2026): with a distributed beam the device paths of ENERGY (momentum
+   * matching), the first MATR/EMATRIX pass and CENTER make the CPU's collective calls */
   if (gpuHelperMatchesCpu(eptr))
     return 1;
   if (gpuReferenceOutputUsesCpuHelpers())
@@ -2141,14 +2206,11 @@ static long gpuFiducialModeSupported(unsigned long mode) {
 }
 
 /* ramped_rf_cavity() finds the voltage, frequency, phase and fiducial on the host as the CPU does,
- * with the device's fiducial times */
+ * with the device's fiducial times (under MPI, findFiducialTime()'s own, gpu_findFiducialTime()); its
+ * particle-count Allreduce comes before the device hooks */
 static long gpuRamprfElementSupported(ELEMENT_LIST *eptr) {
   RAMPRF *ramprf;
 
-#if USE_MPI
-  if (distributedBeam)
-    return 0;
-#endif
   if (!eptr || eptr->type != T_RAMPRF || !eptr->p_elem)
     return 0;
   ramprf = (RAMPRF *)eptr->p_elem;
@@ -2158,14 +2220,11 @@ static long gpuRamprfElementSupported(ELEMENT_LIST *eptr) {
 }
 
 /* MODRF: the mean time and the record file stay on the host with the CPU's code (mod_rfca.c); the kicks are
- * RAMPRF's on the device */
+ * RAMPRF's on the device.  The device hands its times to the CPU's sum, whose KahanParallel() runs as
+ * on the CPU under MPI. */
 static long gpuModrfElementSupported(ELEMENT_LIST *eptr) {
   MODRF *modrf;
 
-#if USE_MPI
-  if (distributedBeam)
-    return 0;
-#endif
   if (!gpuEnableModrf || !eptr || eptr->type != T_MODRF || !eptr->p_elem || !KahanPlus)
     return 0;
   modrf = (MODRF *)eptr->p_elem;
@@ -2174,23 +2233,59 @@ static long gpuModrfElementSupported(ELEMENT_LIST *eptr) {
   return gpuFiducialModeSupported(gpuRfcwFiducialMode(modrf->fiducial));
 }
 
+static long gpuRfcwWakeActive(RFCW *rfcw, long *hasWake, long *hasTrwake);
+/* RFCA's and RFCW's change-p0 paths on the device.  gpu-Pelegant keeps them on the CPU when the beam isn't
+ * distributed: there (trajectory correction, for one) the ranks track copies, and the response columns are
+ * split between the master, on the CPU, and the workers; a device rounding then lands in some columns only,
+ * and an ill-conditioned correction can blow it up (full457MeV: one ulp in the response, 5% in the kicks). */
+static long gpuRfcaChangeP0DeviceAllowed(void) {
+  if (!gpuEnableRfcaChangeP0Drift)
+    return 0;
+#if USE_MPI
+  if (!distributedBeam)
+    return 0;
+#endif
+  return 1;
+}
+
+/* gpu-Pelegant: with a distributed beam the device RFCW makes trackRfCavityWithWakes()'s collective calls,
+ * those of each wake's track_through_wake() and track_through_trwake() included (gpu_track_through_wake()
+ * and gpu_track_through_trwake()), which suits a beam that is one bunch over all ranks; the LSC kick stays
+ * on the CPU there */
+static long gpuRfcwMpiUnsupported(RFCW *rfcw) {
+#if USE_MPI
+  long hasWake = 0, hasTrwake = 0;
+
+  if (!distributedBeam)
+    return 0;
+  /* LSC is on since November 19, 2026 (gpuRfcwLscKickMpi()) */
+  gpuRfcwWakeActive(rfcw, &hasWake, &hasTrwake);
+  /* Until CPU fixes 19 and 22 are committed (elegant-CPU-bugs-and-fixes.md), an RFCW with a wake stays on the
+   * CPU with a distributed beam: the device's wakes make the collective calls of the fixed track_through_wake()
+   * and track_through_trwake() (computeBunchTimeMeans_p()), which a rank on the CPU doesn't make (see
+   * gpu_mpi_one_bunch_on_device()).  Restore "&& !gpuSingleBunchBeamGlobal" with those fixes. */
+  return hasWake || hasTrwake;
+#else
+  (void)rfcw;
+  return 0;
+#endif
+}
+
 static long gpuRfcwRfOnlyElementSupported(ELEMENT_LIST *eptr) {
   RFCW *rfcw;
   double phase = 0;
 
-#if USE_MPI
-  if (distributedBeam)
-    return 0;
-#endif
   if (!eptr || eptr->type != T_RFCW || !eptr->p_elem)
     return 0;
   rfcw = (RFCW *)eptr->p_elem;
+  if (gpuRfcwMpiUnsupported(rfcw))
+    return 0;
   if (rfcw->cellLength <= 0 || rfcw->length <= 0)
     return 0;
   if (rfcw->Q != 0 || rfcw->change_t || rfcw->linearize ||
       rfcw->backtrack)
     return 0;
-  if ((rfcw->change_p0 || gpuRunAlwaysChangeP0) && !gpuEnableRfcaChangeP0Drift)
+  if ((rfcw->change_p0 || gpuRunAlwaysChangeP0) && !gpuRfcaChangeP0DeviceAllowed())
     return 0;
   if (gpuRfcwStringPresent(rfcw->bodyFocusModel))
     return 0;
@@ -2224,19 +2319,17 @@ static long gpuRfcwRfOnlyKickElementSupported(ELEMENT_LIST *eptr) {
   RFCW *rfcw;
   double phase = 0;
 
-#if USE_MPI
-  if (distributedBeam)
-    return 0;
-#endif
   if (!eptr || eptr->type != T_RFCW || !eptr->p_elem)
     return 0;
   rfcw = (RFCW *)eptr->p_elem;
+  if (gpuRfcwMpiUnsupported(rfcw))
+    return 0;
   if (rfcw->cellLength <= 0 || rfcw->length <= 0)
     return 0;
   if (rfcw->Q != 0 || rfcw->change_t || rfcw->linearize ||
       rfcw->backtrack)
     return 0;
-  if ((rfcw->change_p0 || gpuRunAlwaysChangeP0) && !gpuEnableRfcaChangeP0Drift)
+  if ((rfcw->change_p0 || gpuRunAlwaysChangeP0) && !gpuRfcaChangeP0DeviceAllowed())
     return 0;
   if (gpuRfcwStringPresent(rfcw->bodyFocusModel))
     return 0;
@@ -2329,19 +2422,17 @@ static long gpuRfcwMatrixWakeElementSupported(ELEMENT_LIST *eptr) {
   double phase = 0;
   long hasWake = 0, hasTrwake = 0;
 
-#if USE_MPI
-  if (distributedBeam)
-    return 0;
-#endif
   if (!eptr || eptr->type != T_RFCW || !eptr->p_elem)
     return 0;
   rfcw = (RFCW *)eptr->p_elem;
+  if (gpuRfcwMpiUnsupported(rfcw))
+    return 0;
   if (rfcw->cellLength <= 0 || rfcw->length <= 0)
     return 0;
   if (rfcw->Q != 0 || rfcw->change_t || rfcw->linearize ||
       rfcw->backtrack)
     return 0;
-  if ((rfcw->change_p0 || gpuRunAlwaysChangeP0) && !gpuEnableRfcaChangeP0Drift)
+  if ((rfcw->change_p0 || gpuRunAlwaysChangeP0) && !gpuRfcaChangeP0DeviceAllowed())
     return 0;
   if (gpuRfcwStringPresent(rfcw->bodyFocusModel))
     return 0;
@@ -2384,19 +2475,17 @@ static long gpuRfcwKickWakeElementSupported(ELEMENT_LIST *eptr) {
   double phase = 0;
   long hasWake = 0, hasTrwake = 0;
 
-#if USE_MPI
-  if (distributedBeam)
-    return 0;
-#endif
   if (!eptr || eptr->type != T_RFCW || !eptr->p_elem)
     return 0;
   rfcw = (RFCW *)eptr->p_elem;
+  if (gpuRfcwMpiUnsupported(rfcw))
+    return 0;
   if (rfcw->cellLength <= 0 || rfcw->length <= 0)
     return 0;
   if (rfcw->Q != 0 || rfcw->change_t || rfcw->linearize ||
       rfcw->backtrack)
     return 0;
-  if ((rfcw->change_p0 || gpuRunAlwaysChangeP0) && !gpuEnableRfcaChangeP0Drift)
+  if ((rfcw->change_p0 || gpuRunAlwaysChangeP0) && !gpuRfcaChangeP0DeviceAllowed())
     return 0;
   if (gpuRfcwStringPresent(rfcw->bodyFocusModel))
     return 0;
@@ -2434,15 +2523,11 @@ static long gpuRfcwKickWakeElementSupported(ELEMENT_LIST *eptr) {
   return 0;
 }
 
-/* With a distributed beam, trackRfCavityWithWakes() first sums the particle count over all ranks,
- * as on the master, which stays on the CPU, so every RFCA does too */
+/* With a distributed beam, trackRfCavityWithWakes() first sums the particle count over all ranks, and
+ * finds the fiducial time with collective calls; gpu_trackRfCavityWithWakes() makes the same calls */
 static long gpuRfcaRemoveInvalidOnlyElementSupported(ELEMENT_LIST *eptr) {
   RFCA *rfca;
 
-#if USE_MPI
-  if (distributedBeam)
-    return 0;
-#endif
   if (!eptr || eptr->type != T_RFCA || !eptr->p_elem)
     return 0;
   rfca = (RFCA *)eptr->p_elem;
@@ -2462,10 +2547,6 @@ static long gpuRfcaRemoveInvalidOnlyElementSupported(ELEMENT_LIST *eptr) {
 static long gpuRfcaNoOpElementSupported(ELEMENT_LIST *eptr) {
   RFCA *rfca;
 
-#if USE_MPI
-  if (distributedBeam)
-    return 0;
-#endif
   if (!eptr || eptr->type != T_RFCA || !eptr->p_elem)
     return 0;
   rfca = (RFCA *)eptr->p_elem;
@@ -2482,10 +2563,6 @@ static long gpuRfcaNoOpElementSupported(ELEMENT_LIST *eptr) {
 static long gpuRfcaThinKickElementSupported(ELEMENT_LIST *eptr) {
   RFCA *rfca;
 
-#if USE_MPI
-  if (distributedBeam)
-    return 0;
-#endif
   if (!eptr || eptr->type != T_RFCA || !eptr->p_elem)
     return 0;
   rfca = (RFCA *)eptr->p_elem;
@@ -2493,7 +2570,7 @@ static long gpuRfcaThinKickElementSupported(ELEMENT_LIST *eptr) {
     return 0;
   if (rfca->volt == 0)
     return 0;
-  if ((rfca->change_p0 || gpuRunAlwaysChangeP0) && !gpuEnableRfcaChangeP0Drift)
+  if ((rfca->change_p0 || gpuRunAlwaysChangeP0) && !gpuRfcaChangeP0DeviceAllowed())
     return 0;
   if (rfca->change_t || rfca->end1Focus || rfca->end2Focus ||
       rfca->linearize || rfca->lockPhase || rfca->backtrack)
@@ -2506,16 +2583,12 @@ static long gpuRfcaThinKickElementSupported(ELEMENT_LIST *eptr) {
 static long gpuRfcaRfOnlyMatrixElementSupported(ELEMENT_LIST *eptr) {
   RFCA *rfca;
 
-#if USE_MPI
-  if (distributedBeam)
-    return 0;
-#endif
   if (!eptr || eptr->type != T_RFCA || !eptr->p_elem)
     return 0;
   rfca = (RFCA *)eptr->p_elem;
   if (rfca->length <= 0 || rfca->volt == 0 || rfca->Q != 0)
     return 0;
-  if ((rfca->change_p0 || gpuRunAlwaysChangeP0) && !gpuEnableRfcaChangeP0Drift)
+  if ((rfca->change_p0 || gpuRunAlwaysChangeP0) && !gpuRfcaChangeP0DeviceAllowed())
     return 0;
   if (rfca->change_t || rfca->linearize || rfca->lockPhase ||
       rfca->backtrack)
@@ -2536,16 +2609,12 @@ static long gpuRfcaRfOnlyMatrixElementSupported(ELEMENT_LIST *eptr) {
 static long gpuRfcaRfOnlyKickElementSupported(ELEMENT_LIST *eptr) {
   RFCA *rfca;
 
-#if USE_MPI
-  if (distributedBeam)
-    return 0;
-#endif
   if (!eptr || eptr->type != T_RFCA || !eptr->p_elem)
     return 0;
   rfca = (RFCA *)eptr->p_elem;
   if (rfca->length <= 0 || rfca->volt == 0 || rfca->Q != 0)
     return 0;
-  if ((rfca->change_p0 || gpuRunAlwaysChangeP0) && !gpuEnableRfcaChangeP0Drift)
+  if ((rfca->change_p0 || gpuRunAlwaysChangeP0) && !gpuRfcaChangeP0DeviceAllowed())
     return 0;
   if (rfca->change_t || rfca->linearize || rfca->lockPhase ||
       rfca->backtrack)
@@ -2563,11 +2632,9 @@ static long gpuRfcaRfOnlyKickElementSupported(ELEMENT_LIST *eptr) {
   return 0;
 }
 
+/* trackKickMap() and trackUndulatorKickMap() make no collective calls, so also in gpu-Pelegant (since
+ * November 19, 2026) */
 static long gpuKickMapElementSupported(ELEMENT_LIST *eptr) {
-#if USE_MPI
-  if (distributedBeam)
-    return 0;
-#endif
   if (gpuBase.backtrack)
     return 0;
   if (!eptr || !eptr->p_elem)
@@ -2968,13 +3035,11 @@ static long gpuWakeDataSupported(WAKE *wake) {
 
 /* With a distributed beam, the CPU's WAKE and TRWAKE sum their histograms over the workers, and
  * the device's would hold only this worker's particles */
+/* With a distributed beam, track_through_wake() hands one-bunch beams to gpu_track_through_wake_mpi(),
+ * which makes the CPU's collective calls */
 static long gpuWakeElementSupported(ELEMENT_LIST *eptr) {
   if (!gpuEnableWakeTrackingDrift)
     return 0;
-#if USE_MPI
-  if (distributedBeam)
-    return 0;
-#endif
   if (!eptr || !eptr->p_elem)
     return 0;
   /* CORGPIPE and CORGPLATES are exactDrift(), a WAKE they build and exactDrift(), all of which go to the
@@ -3016,10 +3081,6 @@ static long gpuTrwakeDataSupported(TRWAKE *wake) {
 static long gpuTrwakeElementSupported(ELEMENT_LIST *eptr) {
   if (!gpuEnableWakeTrackingDrift)
     return 0;
-#if USE_MPI
-  if (distributedBeam)
-    return 0;
-#endif
   if (!eptr || !eptr->p_elem || eptr->type != T_TRWAKE)
     return 0;
   return gpuTrwakeDataSupported((TRWAKE *)eptr->p_elem);
@@ -3032,8 +3093,9 @@ static long gpuCombinedWakeElementSupported(ELEMENT_LIST *eptr) {
   if (!gpuEnableCombinedWake || !eptr || !eptr->p_elem)
     return 0;
 #if USE_MPI
-  if (distributedBeam)
-    return 0;
+  /* with a distributed beam track_through_cwake() hands a one-bunch beam to gpu_track_through_cwake_mpi(),
+   * and IMPEDANCE, ZLONGIT and ZTRANSVERSE to their gpu_track_through_*_mpi(), which make the CPU's
+   * collective calls (November 19, 2026) */
 #endif
   if (eptr->type == T_IMPEDANCE) {
     IMPEDANCE *imp = (IMPEDANCE *)eptr->p_elem;
@@ -3139,10 +3201,6 @@ static long gpuRfdfElementSupported(ELEMENT_LIST *eptr) {
 }
 
 static long gpuSreffectsElementSupported(ELEMENT_LIST *eptr) {
-#if USE_MPI
-  (void)eptr;
-  return 0;
-#else
   SREFFECTS *sreffects;
 
   if (!gpuEnableSreffects || gpuBase.backtrack)
@@ -3153,16 +3211,11 @@ static long gpuSreffectsElementSupported(ELEMENT_LIST *eptr) {
   if (sreffects->DdeltaRef > 0)
     return 0;
   return 1;
-#endif
 }
 
 /* ILMATRIX on the device.  Spin tracking, the messages VERBOSITY asks for and global loss coordinates
  * stay with the CPU. */
 static long gpuIlmatrixElementSupported(ELEMENT_LIST *eptr) {
-#if USE_MPI
-  (void)eptr;
-  return 0;
-#else
   if (!gpuEnableIlmatrix || gpuBase.backtrack)
     return 0;
   if (!eptr || eptr->type != T_ILMATRIX || !eptr->p_elem)
@@ -3170,14 +3223,9 @@ static long gpuIlmatrixElementSupported(ELEMENT_LIST *eptr) {
   if (spinCoordOffset || globalLossCoordOffset > 0)
     return 0;
   return !((ILMATRIX *)eptr->p_elem)->verbosity;
-#endif
 }
 
 static long gpuRfmodeElementSupported(ELEMENT_LIST *eptr) {
-#if USE_MPI
-  (void)eptr;
-  return 0;
-#else
   long noise;
   RFMODE *rfmode;
   FRFMODE *frfmode;
@@ -3235,10 +3283,8 @@ static long gpuRfmodeElementSupported(ELEMENT_LIST *eptr) {
     return 1;
   }
   return 0;
-#endif
 }
 
-#if !USE_MPI
 static long gpuTfeedbackPickupCoordinate(const TFBPICKUP *pickup) {
   if (!pickup || !pickup->plane)
     return -1;
@@ -3282,13 +3328,8 @@ static long gpuTfeedbackPickupSupported(const TFBPICKUP *pickup) {
   return pickup && (pickup->bunchedBeamMode == 0 || gpuSingleBunchBeam) &&
          gpuTfeedbackPickupCoordinate(pickup) >= 0;
 }
-#endif
 
 static long gpuTfeedbackElementSupported(ELEMENT_LIST *eptr) {
-#if USE_MPI
-  (void)eptr;
-  return 0;
-#else
   if (!gpuEnableTfeedback || gpuBase.backtrack || !eptr || !eptr->p_elem)
     return 0;
   if (eptr->type == T_TFBPICKUP)
@@ -3309,7 +3350,6 @@ static long gpuTfeedbackElementSupported(ELEMENT_LIST *eptr) {
     return 1;
   }
   return 0;
-#endif
 }
 
 static long gpuBggexpElementSupported(ELEMENT_LIST *eptr) {
@@ -3422,10 +3462,6 @@ static long gpuFtableElementSupported(ELEMENT_LIST *eptr) {
 }
 
 static long gpuBmxyzElementSupported(ELEMENT_LIST *eptr) {
-#if USE_MPI
-  (void)eptr;
-  return 0;
-#else
   BMAPXYZ *bmxyz;
   BMAPXYZ_DATA *data;
   long tableLength;
@@ -3471,14 +3507,9 @@ static long gpuBmxyzElementSupported(ELEMENT_LIST *eptr) {
   if (tableLength != data->points)
     return 0;
   return 1;
-#endif
 }
 
 static long gpuLorentzElementSupported(ELEMENT_LIST *eptr) {
-#if USE_MPI
-  (void)eptr;
-  return 0;
-#else
   if (!gpuEnableLorentz || gpuBase.backtrack || !eptr || !eptr->p_elem)
     return 0;
   switch (eptr->type) {
@@ -3538,16 +3569,11 @@ static long gpuLorentzElementSupported(ELEMENT_LIST *eptr) {
   default:
     return 0;
   }
-#endif
 }
 
 /* LSRMDLTR as motion() tracks it with the non-adaptive Runge-Kutta integrator. The other integrators
  * stay on the CPU, as does anything motion() would reject, so that the CPU gives the message. */
 static long gpuLsrmdltrElementSupported(ELEMENT_LIST *eptr) {
-#if USE_MPI
-  (void)eptr;
-  return 0;
-#else
   static char *gpuMotionMethods[4] = {(char *)"runge-kutta", (char *)"bulirsch-stoer",
                                       (char *)"non-adaptive runge-kutta", (char *)"modified midpoint"};
   static char *gpuLsrmdltrFieldExpansions[3] = {(char *)"ideal", (char *)"exact", (char *)"leading terms"};
@@ -3566,16 +3592,11 @@ static long gpuLsrmdltrElementSupported(ELEMENT_LIST *eptr) {
       lsr->laserM < 0 || lsr->laserM > 4 || lsr->laserN < 0 || lsr->laserN > 4)
     return 0;
   return 1;
-#endif
 }
 
 /* RFTMEZ0, TWLA, MAPSOLENOID, TMCF, CEPL, TWPL and TWMTA as motion() tracks them with the non-adaptive Runge-Kutta
  * integrator; the other integrators stay on the CPU, as does anything motion() would reject */
 static long gpuMotionElementSupported(ELEMENT_LIST *eptr) {
-#if USE_MPI
-  (void)eptr;
-  return 0;
-#else
   static char *gpuMotionMethods[4] = {(char *)"runge-kutta", (char *)"bulirsch-stoer",
                                       (char *)"non-adaptive runge-kutta", (char *)"modified midpoint"};
   char *method;
@@ -3632,7 +3653,6 @@ static long gpuMotionElementSupported(ELEMENT_LIST *eptr) {
   if (!method || match_string(method, gpuMotionMethods, 4, 0) != 2 || nSteps < 2)
     return 0;
   return 1;
-#endif
 }
 
 /* BEAMBEAM: a kick a particle from a fixed opposing beam, no sums, losses or random numbers, so also in
@@ -3677,13 +3697,8 @@ static long gpuLscDataSupported(LSCDRIFT *lsc) {
 static long gpuLscElementSupported(ELEMENT_LIST *eptr) {
   LSCDRIFT *lsc;
 
-#if USE_MPI
-  /* The CUDA histogram/variance path is local to a rank. The CPU element
-   * performs collective reductions, including master participation. Mixing
-   * these paths deadlocks and would not give a global space-charge field. */
-  if (distributedBeam)
-    return 0;
-#endif
+  /* With a distributed beam gpu_track_through_lscdrift() makes the CPU's collective calls
+   * (gpuTrackLscdriftMpi()) */
   if (!gpuEnableLscTracking)
     return 0;
   if (!eptr || !eptr->p_elem || eptr->type != T_LSCDRIFT)
@@ -3698,10 +3713,6 @@ static long gpuLscElementSupported(ELEMENT_LIST *eptr) {
 }
 
 static long gpuHistogramElementSupported(ELEMENT_LIST *eptr) {
-#if USE_MPI
-  (void)eptr;
-  return 0;
-#else
   HISTOGRAM *histogram;
 
   if (!gpuEnableHistogram || !eptr || eptr->type != T_HISTOGRAM ||
@@ -3711,7 +3722,6 @@ static long gpuHistogramElementSupported(ELEMENT_LIST *eptr) {
   if (histogram->disable || histogram->bins < 2)
     return 0;
   return 1;
-#endif
 }
 
 static long gpuExactDriftElement(long type) {
@@ -3725,10 +3735,6 @@ static long gpuCsrDriftElementSupported(ELEMENT_LIST *eptr) {
 
   if (!gpuEnableCsrResident)
     return 0;
-#if USE_MPI
-  if (distributedBeam)
-    return 0;
-#endif
   if (gpuCsrCpuForOrderedOutput())
     return 0;
   if (!eptr || eptr->type != T_CSRDRIFT || !eptr->p_elem)
@@ -3736,18 +3742,21 @@ static long gpuCsrDriftElementSupported(ELEMENT_LIST *eptr) {
   csrDrift = (CSRDRIFT *)eptr->p_elem;
   if (csrDrift->LSCBins)
     return 0;
+#if USE_MPI
+  /* With a distributed beam every call of track_through_driftCSR() sums the particle count over all
+   * ranks, CSR or not, so a device rank always runs that routine, with its loops over particles on
+   * the device (gpu_track_through_driftCSR()); since November 19, 2026 */
+  if (distributedBeam)
+    return gpuEnableCsrDriftElement && track_through_driftCSR_cuda_resident_entry &&
+           csrDriftHasWakeToApply;
+#endif
   if (!csrDrift->csr)
     return 1;
-#if USE_MPI
-  /* csbend.c builds the device steps of a drift with CSR only without MPI */
-  return 0;
-#else
   /* Since November 13, 2026 a drift with CSR on stays on the device too: the host computes the wake
    * as before and the device does the loops over particles, in the CPU's arithmetic.
    * ELEGANT_GPU_ENABLE_CSR_DRIFT_ELEMENT=0 sends these drifts back to the CPU. */
   return gpuEnableCsrDriftElement && track_through_driftCSR_cuda_resident_entry &&
          csrDriftHasWakeToApply;
-#endif
 }
 
 static long gpuParticleCountMeetsThreshold(long nParticles, long minParticles) {
@@ -3820,12 +3829,10 @@ static long gpuWakeParticleCountAllowed(long nParticles) {
 /* With a distributed beam, the CPU's SCMULT finds the beam size over all the workers, and the
  * device's moments would be this worker's alone */
 static long gpuScmultAllowed(long nParticles) {
+  /* With a distributed beam (gpu-Pelegant, November 19, 2026) insertSCeffects.cc takes its sums with the
+   * CPU code and its MPI calls, on a read-only copy, and only the kick runs here */
   if (!gpuEnableScmult)
     return 0;
-#if USE_MPI
-  if (distributedBeam)
-    return 0;
-#endif
   if (!gpuBase.initialized || gpuBase.activeDevice < 0 || nParticles <= 0)
     return 0;
   if (!gpuParticleCountAllowed(nParticles, gpuBase.scmultMinParticles))
@@ -4054,6 +4061,30 @@ void gpuSetAfterElementAperture(long active) { gpuAfterElementAperture = active 
 void gpuSetBunchAssignments(double **coord, long np, long idSlotsPerBunch) {
   long ip;
 
+#if USE_MPI
+  /* Every rank comes here at each tracking call.  With a distributed beam the bunch range over all ranks
+   * decides once, with one pair of reductions, whether the whole beam is one bunch, so an element that
+   * must choose its path before its first collective call (RFCW with wakes) can. */
+  if (distributedBeam) {
+    long ibMin = LONG_MAX, ibMax = LONG_MIN, ibMinGlobal, ibMaxGlobal, ib;
+
+    if (idSlotsPerBunch > 0 && !isMaster && coord && bunchIndex < totalPropertiesPerParticle)
+      for (ip = 0; ip < np; ip++) {
+        ib = coord[ip][bunchIndex];
+        if (ib < ibMin)
+          ibMin = ib;
+        if (ib > ibMax)
+          ibMax = ib;
+      }
+    MPI_Allreduce(&ibMin, &ibMinGlobal, 1, MPI_LONG, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&ibMax, &ibMaxGlobal, 1, MPI_LONG, MPI_MAX, MPI_COMM_WORLD);
+    gpuSingleBunchBeamGlobal = idSlotsPerBunch <= 0 || ibMinGlobal == LONG_MAX || ibMinGlobal == ibMaxGlobal;
+    if (gpuVerbose)
+      fprintf(stderr, "elegant CUDA: bunch index over all ranks %ld to %ld (ID slots %ld): %s\n",
+              ibMinGlobal, ibMaxGlobal, idSlotsPerBunch, gpuSingleBunchBeamGlobal ? "one bunch" : "several bunches");
+  } else
+    gpuSingleBunchBeamGlobal = 1;
+#endif
   gpuSingleBunchBeam = 1;
   if (idSlotsPerBunch <= 0)
     return;
@@ -4264,9 +4295,15 @@ static long gpuCsrCsbendDeviceEntrySupported(ELEMENT_LIST *eptr,
  * The estimate uses the lattice and the particle count, never a clock.  The copies are taken at 10 ns a
  * particle each, twice what was measured, and the CPU's numbers are the low ends, so the estimate errs
  * toward leaving the island on the CPU: a lone first-order drift stays there (16 ns against 9 to 13 ns
- * measured).  ELEGANT_GPU_SHORT_GPU_ISLAND_BY_COST=0 goes back to the count alone.  gpu-Pelegant keeps
- * the count: these timings are the serial build's. */
-#if !USE_MPI
+ * measured).  ELEGANT_GPU_SHORT_GPU_ISLAND_BY_COST=0 goes back to the count alone.
+ *
+ * gpu-Pelegant uses it too, with this rank's own particle count (December 3, 2026).  It had kept the count,
+ * the timings being the serial build's, but a worker's copies and CPU elements cost what elegant's do for
+ * the same number of particles.  With the count alone, one worker with LCLS-II's 1,000,000 particles
+ * tracked 17 elements a step on the CPU that gpu-elegant sends to the device, the CSBEND and drifts next
+ * to its CPU-only bends: 7 s a step on top of gpu-elegant's 13 s (results/2026-12-03_item3-overhead).
+ * Each rank decides for itself, as it already did from its own beam; these elements make no collective
+ * calls, and their device paths give the CPU's numbers. */
 #define GPU_SHORT_ISLAND_COPY_US 20.0
 #define GPU_SHORT_ISLAND_COPY_US_PER_PARTICLE 0.01
 #define GPU_SHORT_ISLAND_MARGIN 1.4
@@ -4291,7 +4328,6 @@ static long gpuShortGpuIslandPaysOnDevice(double cpuNs, double deviceUs, long nP
 
   return cpuUs >= GPU_SHORT_ISLAND_MARGIN * (deviceUs + tripUs);
 }
-#endif
 
 /* hostCurrent: whether the host holds the beam, which a walk through the lattice ahead of tracking
  * (gpuChooseSmallBeamThresholds) supplies for itself.  byCost, if not NULL, is set to 1 when the island
@@ -4300,9 +4336,7 @@ static long gpuShortGpuIslandAhead(ELEMENT_LIST *eptr, long nParticles, long hos
   ELEMENT_LIST *next;
   long cost = 0;
   unsigned long flags;
-#if !USE_MPI
   double cpuNs = 0, deviceUs = 0;
-#endif
 
   if (byCost)
     *byCost = 0;
@@ -4340,23 +4374,19 @@ static long gpuShortGpuIslandAhead(ELEMENT_LIST *eptr, long nParticles, long hos
       cost += (entity_description[next->type].flags & IS_MAGNET) ? 2 : 1;
       if (cost > gpuShortGpuIslandMaxElements)
         return 0;
-#if !USE_MPI
       gpuShortGpuIslandAddCost(next, &cpuNs, &deviceUs);
-#endif
       continue;
     }
     if (gpuResidentCsrCsbendFollowsIsland(next, nParticles))
       return 0;
     if (next == eptr)
       return 0;
-#if !USE_MPI
     /* short by its elements: the device takes it all the same if that costs less */
     if (gpuShortGpuIslandByCost && gpuShortGpuIslandPaysOnDevice(cpuNs, deviceUs, nParticles)) {
       if (byCost)
         *byCost = 1;
       return 0;
     }
-#endif
     return !gpuElementEligible(next, nParticles);
   }
   return 0;
@@ -5872,6 +5902,13 @@ static void gpuMarkHostWillChange(void) {
   gpuDeviceIslandHasCsbend = 0;
   gpuScmultMomentCacheValid = 0;
   if (gpuAcceptedBuffer.hostAccepted) {
+    /* A read-only sync leaves the coordinates current on both sides, so a CPU element after it skips the
+     * full sync, but not the accepted rows, which an aperture on the device may have moved since. Bring
+     * them back before the host moves them (gpu-Pelegant, whose beam sums are always read-only syncs) */
+    if (gpuAcceptedBuffer.deviceCurrent && !gpuAcceptedBuffer.hostCurrent &&
+        gpuCopyAcceptedDeviceToHost(gpuBase.nParticles, "accepted rows before host coordinate mutation") &&
+        gpuVerbose)
+      fprintf(stderr, "elegant CUDA: accepted rows copied to the host before host coordinate mutation.\n");
     gpuAcceptedBuffer.hostCurrent = 1;
     gpuAcceptedBuffer.deviceCurrent = 0;
   }
@@ -6820,6 +6857,18 @@ void gpuBaseInit(double **coord, long nOriginal, double **accepted, double **los
   gpuIsrReferenceFills = gpuIsrReferenceDraws = 0;
   gpuLscReferenceCalls = 0;
   gpuMatchEnergyCpuOrderCalls = gpuMatchEnergySkippedCalls = 0;
+  gpuDistributedSumsFirstSeconds = gpuDistributedSumsCenteredSeconds = 0;
+  gpuDistributedSumsSpanSeconds = gpuDistributedSumsSpanStart = 0;
+  gpuDistributedSumsTimedCalls = 0;
+  gpuMatchEnergyTotalSeconds = gpuMatchEnergyCompareSeconds = 0;
+  gpuMatchEnergySumSeconds = gpuMatchEnergyMpiSeconds = 0;
+  gpuMatchEnergyTimedCalls = 0;
+  gpuFiducialTimeSeconds = 0;
+  gpuFiducialTimeTimedCalls = 0;
+  memset(gpuElementSpanSeconds, 0, sizeof(gpuElementSpanSeconds));
+  memset(gpuElementSpanCalls, 0, sizeof(gpuElementSpanCalls));
+  gpuElementSpanStart = 0;
+  gpuElementSpanType = -1;
   gpuBase.reductionOutputNeeded = reductionOutputNeeded ? 1 : 0;
   gpuBase.backtrack = backtrack ? 1 : 0;
   gpuDeviceIslandHasCsbend = 0;
@@ -6835,6 +6884,7 @@ void gpuBaseInit(double **coord, long nOriginal, double **accepted, double **los
                      "ELEGANT_GPU_MIN_MATRIX_PARTICLES",
                      gpuBase.minParticles);
   gpuHelperMinParticlesExplicit = gpuEnvSet("ELEGANT_GPU_MIN_HELPER_PARTICLES");
+  gpuMatchEnergyMpiOnCpu = gpuEnvFlag("ELEGANT_GPU_MATCH_ENERGY_MPI_ON_CPU");
   gpuMatchEnergyCpuOrderSetting = gpuEnvSet("ELEGANT_GPU_MATCH_ENERGY_CPU_ORDER") ?
     gpuEnvFlag("ELEGANT_GPU_MATCH_ENERGY_CPU_ORDER") : -1;
   gpuBase.helperMinParticles = gpuEnvLong("ELEGANT_GPU_MIN_HELPER_PARTICLES", gpuBase.minParticles);
@@ -6842,6 +6892,9 @@ void gpuBaseInit(double **coord, long nOriginal, double **accepted, double **los
   gpuEnableOutputBeamSums =
     !gpuEnvSet("ELEGANT_GPU_ENABLE_OUTPUT_BEAM_SUMS") ||
     gpuEnvFlag("ELEGANT_GPU_ENABLE_OUTPUT_BEAM_SUMS");
+  gpuEnableDistributedBeamSums =
+    !gpuEnvSet("ELEGANT_GPU_ENABLE_DISTRIBUTED_BEAM_SUMS") ||
+    gpuEnvFlag("ELEGANT_GPU_ENABLE_DISTRIBUTED_BEAM_SUMS");
   gpuOutputDriftReductionMinParticlesExplicit =
     gpuEnvSetEither("ELEGANT_GPU_MIN_OUTPUT_DRIFT_REDUCTION_PARTICLES",
                     "ELEGANT_GPU_MIN_REDUCTION_PARTICLES");
@@ -7127,60 +7180,47 @@ void gpuBaseInit(double **coord, long nOriginal, double **accepted, double **los
     !gpuRfcaChangeP0DriftExplicit ||
     gpuEnvFlag("ELEGANT_GPU_ENABLE_RFCA_CHANGE_P0_DRIFT");
 #if USE_MPI
-  /* gpu-Pelegant keeps the wake, RFCW and (below) change-p0 paths off unless asked: the November 10
-   * validation covered the serial build only */
-  if (!gpuWakeTrackingDriftExplicit)
-    gpuEnableWakeTrackingDrift = 0;
-  if (!gpuRfcwTrackingDriftExplicit)
-    gpuEnableRfcwTrackingDrift = 0;
-  if (!gpuCsbendDriftExplicit)
-    gpuEnableCsbendDrift = 0;
-  if (!gpuCsrTrackingExplicit) {
-    gpuEnableCsrTracking = 0;
-    gpuEnableCsrResident = 0;
-  } else if (!gpuCsrResidentExplicit) {
-    gpuEnableCsrResident = 0;
-  }
-  if (!gpuScmultExplicit)
-    gpuEnableScmult = 0;
-  if (!gpuCombinedWakeExplicit) {
-    gpuEnableCombinedWake = 0;
+  /* CSBEND is on as in elegant since November 18, 2026: its
+   * device path makes no collective calls, and with 4 ranks the GPU_VERIFY build matched CPU Pelegant at
+   * every CSBEND of the forced routine list (90,997 checks in 31 tests).  WAKE, TRWAKE and RFCW are on
+   * since November 19, 2026: for a beam that is one bunch over all ranks their device paths make the CPU
+   * routines' collective calls (gpu_track_through_wake_mpi(), gpu_track_through_trwake_mpi(), and the
+   * RFCW dispatch in gpu_track_through_rfcw()).  CSR (CSRCSBEND, CSRDRIFT) is on as in elegant since
+   * November 19, 2026 too: csbend.c's routines run with their collective calls in place and only their
+   * loops over particles on the device, and the device's time range makes find_global_min_max()'s
+   * calls. */
+  /* SCMULT is on since November 19, 2026: with a distributed beam insertSCeffects.cc makes its sums and
+   * MPI calls with the CPU code on a read-only copy of the particles, and the device only kicks */
+  (void)gpuScmultExplicit;
+  /* The combined wake is on since November 19, 2026 for CWAKE, IMPEDANCE, ZLONGIT and ZTRANSVERSE with a
+   * one-bunch beam (gpu_track_through_*_mpi()).  Its multibunch and FFT variants stay off unless asked. */
+  (void)gpuCombinedWakeExplicit;
+  if (!gpuEnvSet("ELEGANT_GPU_ENABLE_COMBINED_WAKE_MULTIBUNCH"))
     gpuEnableCombinedWakeMultibunch = 0;
+  if (!gpuEnvSet("ELEGANT_GPU_ENABLE_COMBINED_WAKE_FFT"))
     gpuEnableCombinedWakeFft = 0;
-  } else {
-    if (!gpuEnvSet("ELEGANT_GPU_ENABLE_COMBINED_WAKE_MULTIBUNCH"))
-      gpuEnableCombinedWakeMultibunch = 0;
-    if (!gpuEnvSet("ELEGANT_GPU_ENABLE_COMBINED_WAKE_FFT"))
-      gpuEnableCombinedWakeFft = 0;
-  }
-  if (!gpuRfcaChangeP0DriftExplicit)
-    gpuEnableRfcaChangeP0Drift = 0;
-  gpuEnableBatchedTuneTracking = 0;
-  gpuEnableBatchedSearchTracking = 0;
-  gpuEnablePolynomialSeries = 0;
-  gpuEnableRfdf = 0;
-  gpuEnableSreffects = 0;
-  gpuEnableIlmatrix = 0;
-  gpuEnableBggexp = 0;
-  gpuEnableBggexpSymplectic = 0;
-  gpuEnableCwiggler = 0;
-  gpuEnableHistogram = 0;
-  gpuEnableFtable = 0;
-  gpuEnableBmxyz = 0;
-  gpuEnableLorentz = 0;
-  gpuEnableLsrmdltr = 0;
-  gpuEnableBeambeam = 0;
-  gpuEnableModrf = 0;
-  gpuEnableRftmez0 = 0;
-  gpuEnableTwla = 0;
-  gpuEnableMapSolenoid = 0;
-  gpuEnableTmcf = gpuEnableCepl = gpuEnableTwpl = gpuEnableTwmta = 0;
-  gpuEnableLgbend = 0;
-  gpuEnableRfmode = 0;
-  gpuEnableFrfmode = 0;
-  gpuEnableTrfmode = 0;
-  gpuEnableFtrfmode = 0;
-  gpuEnableTfeedback = 0;
+  /* RFCA's change-p0 paths are on as in elegant since November 19, 2026: with a distributed beam the
+   * device paths make trackRfCavityWithWakes()'s particle count and fiducial-time calls, and momentum
+   * matching do_match_energy()'s sums over the ranks (gpu_do_match_energy()). */
+  /* POLYSERIES, RFDF, BGGEXP, CWIGGLER, FTABLE, BMXYZ, the Lorentz elements and LGBEND are on as in elegant
+   * since November 18, 2026: their CPU routines make no collective calls (LGBEND's centroid output makes its
+   * workers-only sums in lgbendWriteCentroidOutput(), which the device path calls too, and RFDF's phase
+   * reference and noise come from prepare_rf_deflector() on the host, as on the CPU), and their random
+   * numbers come from each rank's own host state.
+   * BEAMBEAM, SREFFECTS and ILMATRIX are on since November 19, 2026: no collective calls, and SREFFECTS
+   * draws from each rank's own random_2.  So are HISTOGRAM, RFMODE, FRFMODE, TRFMODE, FTRFMODE,
+   * TFBPICKUP and TFBDRIVER, whose device paths now hand each rank's sums or counts to the CPU code's
+   * reductions: HISTOGRAM bins after the min and max over all ranks, the cavities and the pickup
+   * return sums rather than means, and every worker makes index_bunch_assignments()'s bunch-range
+   * calls on the device or not (gpu_mpi_one_bunch_on_device()). */
+  /* motion() (RFTMEZ0, TWLA, MAPSOLENOID, TMCF, CEPL, TWPL, TWMTA, LSRMDLTR) and MODRF are on as in elegant since
+   * November 19, 2026: the fiducial selection and findFiducialTime() run the CPU's code with its collective
+   * calls, gpu_track_motion() and gpu_track_lsrmdltr() make motion()'s closing particle-count Allreduce, and
+   * MODRF's mean time is the CPU's sum and KahanParallel(). */
+  /* The batched tune and search programs are on as in elegant since November 19, 2026: every rank,
+   * the master included, runs its own share of a frequency map, tune footprint, momentum aperture or
+   * line aperture search (distributedBeam is 0 there, so do_tracking() makes no collective call), and
+   * the programs take no element that makes one (HAS_MPI_COLLECTIVE, UNIPROCESSOR). */
 #endif
   gpuAvoidShortGpuIslands = !gpuEnvSet("ELEGANT_GPU_AVOID_SHORT_GPU_ISLANDS") ||
                             gpuEnvFlag("ELEGANT_GPU_AVOID_SHORT_GPU_ISLANDS");
@@ -7235,19 +7275,10 @@ void gpuBaseInit(double **coord, long nOriginal, double **accepted, double **los
   }
 #endif
 
-  if (gpuEnvSet("ELEGANT_GPU_DEVICE")) {
+  if (gpuEnvSet("ELEGANT_GPU_DEVICE"))
     activeDevice = gpuEnvLong("ELEGANT_GPU_DEVICE", 0);
-  } else {
-    activeDevice = 0;
-#if USE_MPI
-    if (n_processors > 1) {
-      if (isSlave && distributedBeam)
-        activeDevice = (myid - 1) % deviceCount;
-      else
-        activeDevice = myid % deviceCount;
-    }
-#endif
-  }
+  else
+    activeDevice = gpuDefaultDevice(deviceCount);
 
   gpuBase.activeDevice = activeDevice;
   if (gpuBase.activeDevice < 0 || gpuBase.activeDevice >= deviceCount) {
@@ -7544,6 +7575,10 @@ static void gpuGeneralThresholdsLower(long count) {
   gpuUpdateMinEligibleParticles();
 }
 
+#endif
+
+/* gpuSmallBeamElementCost() also serves the short-island rule, which gpu-Pelegant uses since December 3,
+ * 2026, so it is built with MPI too; the small-beam walk and thresholds below stay serial */
 /* What one element costs the CPU, in ns a particle, and the device, in us, for a beam of a few thousand.
  * From show_element_timing on November 11, 2026 (rfRef1, ibScatter3, scRing1, multipoles3, centroid2,
  * feedback2, srEffects2, rcol1, bggexp1 and the APS-U ring).  A CSBEND slice cost the CPU 540 to 800 ns
@@ -7704,6 +7739,8 @@ static long gpuSmallBeamElementCost(ELEMENT_LIST *eptr, long sums, double *cpuNs
   *deviceUs += 20 + 5.0 * kicks;
   return kicks;
 }
+
+#if !USE_MPI
 
 typedef struct {
   double cpuNs, deviceUs;  /* one pass of the elements the device would take */
@@ -7975,7 +8012,7 @@ void gpuBaseDealloc(void) {
   gpuMatchEnergyDelta = NULL;
   gpuMatchEnergyDeltaCapacity = 0;
   gpuCudaColumnSnapshotRelease();
-  gpuMatchEnergyMatchedValid = 0;
+  gpuMatchEnergyMatchedValid = gpuMatchEnergyMatchedSumValid = 0;
   free(gpuRfmodeHostHistogram);
   gpuRfmodeHostHistogram = NULL;
   gpuRfmodeHostHistogramCapacity = 0;
@@ -8071,6 +8108,15 @@ void setElementGpuData(void *eptr0, long nParticles) {
   ELEMENT_LIST *eptr = (ELEMENT_LIST *)eptr0;
   long eligible = 0;
 
+  if (gpuEnvFlag("ELEGANT_GPU_PROFILE_TIMING")) {
+    double now = wallSeconds();
+    if (gpuElementSpanType >= 0 && gpuElementSpanStart > 0) {
+      gpuElementSpanSeconds[gpuElementSpanType] += now - gpuElementSpanStart;
+      gpuElementSpanCalls[gpuElementSpanType]++;
+    }
+    gpuElementSpanType = eptr && eptr->type >= 0 && eptr->type < N_TYPES ? eptr->type : -1;
+    gpuElementSpanStart = now;
+  }
   gpuBase.element = eptr0;
   gpuBase.nParticles = nParticles;
   gpuBase.elementOnGpu = 0;
@@ -8136,7 +8182,6 @@ long getElementOnGpu(void) {
   return gpuBase.elementOnGpu;
 }
 
-#if !USE_MPI
 /* The batched-tune settings, which gpuBaseInit() reads at the first tracking call.  A tune
  * footprint's first batch can come before any tracking, so read them here until then. */
 static long gpuBatchedTuneEnabledNow(void) {
@@ -8154,24 +8199,14 @@ static long gpuBatchedTuneMinParticlesNow(void) {
   particles = gpuEnvLong("ELEGANT_GPU_MIN_BATCHED_TUNE_PARTICLES", 32);
   return particles < 1 ? 1 : particles;
 }
-#endif
 
 long gpu_batched_tune_tracking_enabled(long particles) {
-#if USE_MPI
-  (void)particles;
-  return 0;
-#else
   if (obstructionDataPresent && obstructionDataPresent())
     return 0;
   return gpuBatchedTuneEnabledNow() && particles >= gpuBatchedTuneMinParticlesNow();
-#endif
 }
 
 long gpu_batched_tune_beamline_supported(void *beamline0) {
-#if USE_MPI
-  (void)beamline0;
-  return 0;
-#else
   LINE_LIST *beamline = (LINE_LIST *)beamline0;
   ELEMENT_LIST *eptr;
   long trackedElements = 0;
@@ -8199,10 +8234,8 @@ long gpu_batched_tune_beamline_supported(void *beamline0) {
     }
   }
   return trackedElements > 0;
-#endif
 }
 
-#if !USE_MPI
 static void gpuTuneProgramRelease(GPU_TUNE_PROGRAM *program) {
   if (!program)
     return;
@@ -8802,9 +8835,7 @@ unsupported:
   gpuTuneProgramRelease(program);
   return 0;
 }
-#endif
 
-#if !USE_MPI
 /* Whether an element takes a time or phase reference that elegant sets again at the start of every
  * do_tracking() call (reset_special_elements() and delete_phase_references(), which run for each
  * call unless run_control's reset_rf_for_each_step is 0; a KICKER's is reset regardless).
@@ -8868,13 +8899,8 @@ static long gpuElementReferenceResetEachCall(ELEMENT_LIST *eptr, ELEMENT_LIST *f
     return 0;
   }
 }
-#endif
 
 long gpu_batched_frequency_map_beamline_supported(void *beamline0) {
-#if USE_MPI
-  (void)beamline0;
-  return 0;
-#else
   LINE_LIST *beamline = (LINE_LIST *)beamline0;
   ELEMENT_LIST *eptr;
 
@@ -8946,14 +8972,9 @@ long gpu_batched_frequency_map_beamline_supported(void *beamline0) {
             "elegant CUDA: full beamline is eligible for batched tune "
             "tracking.\n");
   return 1;
-#endif
 }
 
 long gpu_batched_frequency_map_cpu_tracking_required(void *beamline0) {
-#if USE_MPI
-  (void)beamline0;
-  return 1;
-#else
   LINE_LIST *beamline = (LINE_LIST *)beamline0;
 
   if (!beamline)
@@ -8980,13 +9001,9 @@ long gpu_batched_frequency_map_cpu_tracking_required(void *beamline0) {
 #endif
   }
   return 1;
-#endif
 }
 
 long gpu_batched_tune_analysis_threads(void) {
-#if USE_MPI
-  return 1;
-#else
   long threads = 1;
 
   if (gpuEnvSet("ELEGANT_GPU_BATCHED_TUNE_THREADS"))
@@ -9001,18 +9018,14 @@ long gpu_batched_tune_analysis_threads(void) {
   if (threads < 1)
     threads = 1;
   return threads > 16 ? 16 : threads;
-#endif
 }
 
-#if !USE_MPI
 /* What the last fused program did, for the activity summary printed if its histories are used */
 static struct {
   long ops, matrix, magnets, apertures, passes;
   float milliseconds;
 } gpuTuneProgramLast;
-#endif
 
-#if !USE_MPI
 /* gpuBaseInit() leaves no active device when a tracking call has the device suppressed, which is how
  * the frequency map's CPU tracking and the checks of the fused program run.  The program needs the
  * device anyway. */
@@ -9026,7 +9039,8 @@ static long gpuTuneProgramSelectDevice(void) {
   if (gpuBase.activeDevice < 0) {
     if (gpuCudaRuntimeGetDeviceCount(&deviceCount) != 0 || deviceCount <= 0)
       return 0;
-    device = gpuEnvSet("ELEGANT_GPU_DEVICE") ? gpuEnvLong("ELEGANT_GPU_DEVICE", 0) : 0;
+    /* each rank its device, as gpuBaseInit() chooses it */
+    device = gpuEnvSet("ELEGANT_GPU_DEVICE") ? gpuEnvLong("ELEGANT_GPU_DEVICE", 0) : gpuDefaultDevice(deviceCount);
     if (device < 0 || device >= deviceCount)
       return 0;
     gpuBase.deviceCount = deviceCount;
@@ -9034,25 +9048,19 @@ static long gpuTuneProgramSelectDevice(void) {
   }
   return gpuSelectDevice();
 }
-#endif
 
 /* Whether a history may differ from the CPU's.  0, the default, takes the device's histories only
  * when they are the CPU's bit for bit; a positive value is the largest difference allowed, as a
  * fraction of the history's largest value. */
 double gpu_batched_tune_history_tolerance(void) {
-#if USE_MPI
-  return 0;
-#else
   const char *text = gpuGetenv("ELEGANT_GPU_TUNE_HISTORY_TOLERANCE");
   double value;
 
   if (!text || !*text || sscanf(text, "%lf", &value) != 1 || !(value > 0))
     return 0;
   return value;
-#endif
 }
 
-#if !USE_MPI
 /* The run settings under which the fused program may stand in for do_tracking(): the program has no
  * per-pass work but its elements' */
 static long gpuTuneProgramRunSupported(LINE_LIST *beamline, RUN *run) {
@@ -9066,17 +9074,11 @@ static long gpuTuneProgramRunSupported(LINE_LIST *beamline, RUN *run) {
     return 0;
   return 1;
 }
-#endif
 
 /* Whether a batch through this beamline can use the fused program's histories: the program takes
  * every element, and either its arithmetic is the CPU's or a tolerance is set.  &tune_footprint
  * batches such a beamline; before, it batched only POLYNOMIALSERIES maps. */
 long gpu_batched_tune_program_beamline(void *beamline0, void *run0) {
-#if USE_MPI
-  (void)beamline0;
-  (void)run0;
-  return 0;
-#else
   LINE_LIST *beamline = (LINE_LIST *)beamline0;
   RUN *run = (RUN *)run0;
   GPU_TUNE_PROGRAM program;
@@ -9091,7 +9093,6 @@ long gpu_batched_tune_program_beamline(void *beamline0, void *run0) {
            (program.historyCertified || gpu_batched_tune_history_tolerance() > 0);
   gpuTuneProgramRelease(&program);
   return usable;
-#endif
 }
 
 /* Tracks a batch of particles for a tune history through the fused program: one kernel launch a
@@ -9108,21 +9109,6 @@ long gpu_batched_tune_program_track(
   void *beamline0, void *run0, double pCentral, const double *coordinate,
   long particles, long stride, long turns, long turnOffset, double *history,
   double *ending, long *alive, long *exact) {
-#if USE_MPI
-  (void)beamline0;
-  (void)run0;
-  (void)pCentral;
-  (void)coordinate;
-  (void)particles;
-  (void)stride;
-  (void)turns;
-  (void)turnOffset;
-  (void)history;
-  (void)ending;
-  (void)alive;
-  (void)exact;
-  return 0;
-#else
   LINE_LIST *beamline = (LINE_LIST *)beamline0;
   RUN *run = (RUN *)run0;
   GPU_TUNE_PROGRAM program;
@@ -9201,7 +9187,6 @@ long gpu_batched_tune_program_track(
   free(status);
   gpuTuneProgramRelease(&program);
   return 1;
-#endif
 }
 
 /* The caller's comparison of the program's results with the CPU's for the particles it checked.
@@ -9210,16 +9195,6 @@ long gpu_batched_tune_program_track(
  * from it, or when the program kept a particle the CPU lost. */
 long gpu_batched_tune_program_checked(long particles, long checked, long exact, long lossMismatches,
                                       long keptButLost, long differing, double maxDifference) {
-#if USE_MPI
-  (void)particles;
-  (void)checked;
-  (void)exact;
-  (void)lossMismatches;
-  (void)keptButLost;
-  (void)differing;
-  (void)maxDifference;
-  return 0;
-#else
   double tolerance = gpu_batched_tune_history_tolerance();
   long usable = !lossMismatches && (!differing || (tolerance > 0 && maxDifference <= tolerance));
 
@@ -9258,19 +9233,13 @@ long gpu_batched_tune_program_checked(long particles, long checked, long exact, 
     gpuBase.gpuKernelSeconds = 0;
   }
   return usable;
-#endif
 }
 
 long gpu_batched_tune_cpu_scope(long cpuOnly) {
-#if USE_MPI
-  (void)cpuOnly;
-  return 0;
-#else
   long before = gpuTrackingSuppressed;
 
   gpuSetTrackingSuppressed(cpuOnly);
   return before;
-#endif
 }
 
 static long gpuTuneOwnRfReferenceScope = 0;
@@ -9287,9 +9256,6 @@ void gpu_batched_tune_own_rf_reference(void *beamline0) {
 }
 
 void gpu_batched_tune_tracking_set_cpu_only(long cpuOnly) {
-#if USE_MPI
-  (void)cpuOnly;
-#else
   gpuSetTrackingSuppressed(cpuOnly);
   gpuOmpTrackingScope = cpuOnly ? 1 : 0;
   if (cpuOnly && gpuVerbose && gpuOmpTrackingThreads > 1)
@@ -9297,31 +9263,19 @@ void gpu_batched_tune_tracking_set_cpu_only(long cpuOnly) {
             "elegant CUDA: loss-sensitive batched CPU tracking will use "
             "%ld OpenMP threads for supported magnet particle loops.\n",
             gpuOmpTrackingThreads);
-#endif
 }
 
 void gpu_batched_tune_tracking_report(const char *operation, long particles,
                                       long turns, long intervals) {
-#if USE_MPI
-  (void)operation;
-  (void)particles;
-  (void)turns;
-  (void)intervals;
-#else
   if (gpuVerbose)
     fprintf(stderr,
             "elegant CUDA: batched %s tracking %ld particles for %ld "
             "interval%s of %ld turns.\n",
             operation ? operation : "tune", particles, intervals,
             intervals == 1 ? "" : "s", turns);
-#endif
 }
 
 long gpu_batched_search_tracking_enabled(long particles) {
-#if USE_MPI
-  (void)particles;
-  return 0;
-#else
   long enabled = gpuBase.initialized ? gpuEnableBatchedSearchTracking :
     (!gpuEnvSet("ELEGANT_GPU_ENABLE_BATCHED_SEARCH_TRACKING") ||
      gpuEnvFlag("ELEGANT_GPU_ENABLE_BATCHED_SEARCH_TRACKING"));
@@ -9332,19 +9286,12 @@ long gpu_batched_search_tracking_enabled(long particles) {
   if (threshold < 1)
     threshold = 1;
   return enabled && particles >= threshold;
-#endif
 }
 
 static long gpuPackApertureContour(GPU_APERTURE_CONTOUR_DATA *data, APCONTOUR *apContour);
-#if !USE_MPI
 static void gpuPinApertureContours(long pin);
-#endif
 
 long gpu_batched_search_beamline_supported(void *beamline0) {
-#if USE_MPI
-  (void)beamline0;
-  return 0;
-#else
   LINE_LIST *beamline = (LINE_LIST *)beamline0;
   ELEMENT_LIST *eptr;
 
@@ -9376,10 +9323,8 @@ long gpu_batched_search_beamline_supported(void *beamline0) {
     }
   }
   return 1;
-#endif
 }
 
-#if !USE_MPI
 /* Elements the device-resident aperture search runs, or 0 if it can't run this beamline */
 static long gpuResidentApertureSearchElements(LINE_LIST *beamline) {
   ELEMENT_LIST *eptr;
@@ -9432,7 +9377,6 @@ static long gpuResidentApertureSearchElements(LINE_LIST *beamline) {
   }
   return elements;
 }
-#endif
 
 /* The batched line search tracks every trial on a line, where the scalar search stops at the first
  * loss, so it pays only when the device-resident search runs the whole beamline, when its batches are
@@ -9440,11 +9384,6 @@ static long gpuResidentApertureSearchElements(LINE_LIST *beamline) {
  * to 1,681 trials and none of these, it took 13% to 34% longer than the scalar search, with the same
  * result. */
 long gpu_batched_aperture_search_worthwhile(void *beamline0, long trials) {
-#if USE_MPI
-  (void)beamline0;
-  (void)trials;
-  return 0;
-#else
   const char *mode = gpuMode();
   long required = gpuBase.initialized ? gpuBase.requiredMode : strcmp(mode, "required") == 0;
   long threshold = gpuBase.initialized ? gpuMinGeneralEligibleParticles :
@@ -9456,6 +9395,11 @@ long gpu_batched_aperture_search_worthwhile(void *beamline0, long trials) {
 #  endif
   if ((gpuBase.initialized && gpuBase.activeDevice < 0) || strcmp(mode, "off") == 0)
     return 0;
+#if USE_MPI
+  /* Pelegant's line search (do_aperture_search_line_p()) batches each rank's trials of a split and has no
+   * device-resident search; trials is the whole first split, as in serial */
+  return required || trials >= threshold;
+#else
   return required || trials >= threshold ||
          gpuResidentApertureSearchElements((LINE_LIST *)beamline0) > 0;
 #endif
@@ -9468,31 +9412,6 @@ long gpu_run_batched_aperture_search(
   double *xLimit, double *yLimit, double *xLost, double *yLost,
   double *sLost, long *lossPass, long *lossElement, double *lossX0,
   double *lossY0, long *originStable) {
-#if USE_MPI
-  (void)beamline0;
-  (void)pCentral;
-  (void)lines;
-  (void)nx;
-  (void)nSplits;
-  (void)splitFraction;
-  (void)nPasses;
-  (void)xmax;
-  (void)ymax;
-  (void)orbit;
-  (void)dxFactor;
-  (void)dyFactor;
-  (void)xLimit;
-  (void)yLimit;
-  (void)xLost;
-  (void)yLost;
-  (void)sLost;
-  (void)lossPass;
-  (void)lossElement;
-  (void)lossX0;
-  (void)lossY0;
-  (void)originStable;
-  return 0;
-#else
   LINE_LIST *beamline = (LINE_LIST *)beamline0;
   ELEMENT_LIST *eptr;
   GPU_BATCHED_APERTURE_ELEMENT *program = NULL;
@@ -9655,7 +9574,6 @@ unsupported:
   gpuPinApertureContours(0);
   free(program);
   return 0;
-#endif
 }
 
 void gpu_configure_batched_momentum_search(const double *deltaById,
@@ -9701,7 +9619,7 @@ void gpu_configure_batched_momentum_search(const double *deltaById,
 long gpu_apply_batched_momentum_search(long particles, long pass,
                                        long target, double dx, double dy,
                                        double pCentral) {
-#if USE_MPI || defined(GPU_VERIFY)
+#if defined(GPU_VERIFY)
   (void)particles;
   (void)pass;
   (void)target;
@@ -9993,6 +9911,34 @@ void displayTimings(void) {
             gpuIsrReferenceFills, gpuIsrReferenceDraws);
   if (gpuEnvFlag("ELEGANT_GPU_PROFILE_TIMING"))
     gpuReportKernelSites();
+  if (gpuEnvFlag("ELEGANT_GPU_PROFILE_TIMING")) {
+    long shown, k, best;
+    short done[N_TYPES];
+    memset(done, 0, sizeof(done));
+    for (shown = 0; shown < 12; shown++) {
+      for (best = -1, k = 0; k < N_TYPES; k++)
+        if (!done[k] && gpuElementSpanCalls[k] && (best < 0 || gpuElementSpanSeconds[k] > gpuElementSpanSeconds[best]))
+          best = k;
+      if (best < 0)
+        break;
+      done[best] = 1;
+      fprintf(stderr, "elegant CUDA: element span %s calls=%lu seconds=%.6f\n",
+              entity_name[best] ? entity_name[best] : "?", gpuElementSpanCalls[best], gpuElementSpanSeconds[best]);
+    }
+  }
+  if (gpuDistributedSumsTimedCalls)
+    fprintf(stderr, "elegant CUDA: distributed beam sums calls=%lu host wall first=%.6fs centered=%.6fs "
+                    "span=%.6fs (first start to centered end)\n",
+            gpuDistributedSumsTimedCalls, gpuDistributedSumsFirstSeconds,
+            gpuDistributedSumsCenteredSeconds, gpuDistributedSumsSpanSeconds);
+  if (gpuMatchEnergyTimedCalls)
+    fprintf(stderr, "elegant CUDA: momentum matching calls=%lu host wall total=%.6fs compare=%.6fs sum=%.6fs "
+                    "mpi=%.6fs\n",
+            gpuMatchEnergyTimedCalls, gpuMatchEnergyTotalSeconds, gpuMatchEnergyCompareSeconds,
+            gpuMatchEnergySumSeconds, gpuMatchEnergyMpiSeconds);
+  if (gpuFiducialTimeTimedCalls)
+    fprintf(stderr, "elegant CUDA: RF fiducial times calls=%lu host wall=%.6fs\n", gpuFiducialTimeTimedCalls,
+            gpuFiducialTimeSeconds);
   if (gpuBase.gpuTrackParticleCount || gpuBase.gpuReductionCount)
     fprintf(stderr,
             "elegant CUDA: kernel detail matrix=%.6fs reduction=%.6fs sparseMatrixTerms=%lu\n",
@@ -10364,6 +10310,44 @@ void compareReductionArrays(double *centroid, double *sigma, void *sums, const c
                          gpuPassiveElementSupported((ELEMENT_LIST *)gpuBase.element, gpuBase.nParticles);
 }
 
+/* The verify build's check of a rank's share of the distributed beam sums against the CPU's, each value
+ * times scale (1/particles for sums), within the reduction tolerances.  With absScale, the absolute
+ * tolerance of value i is the relative tolerance times absScale[i], the size of the terms summed, so a
+ * small centroid of large coordinates isn't checked only to the fixed absolute tolerance.  Exits on a
+ * mismatch. */
+void gpu_verify_distributed_beam_sums(const char *label, const double *cpu, const double *gpu,
+                                      long n, double scale, const double *absScale) {
+  double absTol = gpuCompareAbsTolerance();
+  double relTol = gpuCompareRelTolerance();
+  double maxAbs = 0, maxRel = 0;
+  long i, mismatches = 0;
+
+  for (i = 0; i < n; i++) {
+    double absDiff, relDiff;
+    if (!gpuValuesClose(cpu[i] * scale, gpu[i] * scale, absScale ? relTol * absScale[i] : absTol, relTol,
+                        &absDiff, &relDiff)) {
+      if (mismatches < 10)
+        fprintf(stderr,
+                "elegant CUDA VERIFY reduction mismatch distributed beam sums %s[%ld] cpu=%.17e gpu=%.17e abs=%.3e rel=%.3e\n",
+                label, i, cpu[i] * scale, gpu[i] * scale, absDiff, relDiff);
+      mismatches++;
+    }
+    if (absDiff > maxAbs)
+      maxAbs = absDiff;
+    if (relDiff > maxRel)
+      maxRel = relDiff;
+  }
+  if (mismatches) {
+    fprintf(stderr,
+            "elegant CUDA VERIFY reduction failed for distributed beam sums %s: %ld mismatches, maxAbs=%.3e, maxRel=%.3e, absTol=%.3e, relTol=%.3e\n",
+            label, mismatches, maxAbs, maxRel, absTol, relTol);
+    exit(1);
+  }
+  if (gpuVerbose)
+    fprintf(stderr, "elegant CUDA VERIFY reduction passed for distributed beam sums %s: maxAbs=%.3e maxRel=%.3e\n",
+            label, maxAbs, maxRel);
+}
+
 void *getGpuBeamSums(void *sums) {
   if (!sums)
     return NULL;
@@ -10464,7 +10448,8 @@ void gpu_offset_beam(long nToTrack, MALIGN *offset, double P_central) {
 }
 
 /* do_match_energy's average: the same Kahan sum, in particle order */
-static double gpuMatchEnergyAverageInCpuOrder(long np, double P_central) {
+/* do_match_energy()'s Kahan sum of the momenta in particle order, and its error term */
+static double gpuMatchEnergySumInCpuOrder(long np, double P_central, double *errorOut) {
   double sum = 0, error = 0;
   float milliseconds = 0;
   long ip;
@@ -10474,7 +10459,8 @@ static double gpuMatchEnergyAverageInCpuOrder(long np, double P_central) {
   if (gpuBase.hostCurrent) {
     for (ip = 0; ip < np; ip++)
       sum = KahanPlus(sum, P_central * (1 + gpuBase.coord[ip][5]), &error);
-    return sum / np;
+    *errorOut = error;
+    return sum;
   }
   if (gpuMatchEnergyDeltaCapacity < np) {
     free(gpuMatchEnergyDelta);
@@ -10490,10 +10476,19 @@ static double gpuMatchEnergyAverageInCpuOrder(long np, double P_central) {
   gpuRecordHelperKernel(milliseconds);
   for (ip = 0; ip < np; ip++)
     sum = KahanPlus(sum, P_central * (1 + gpuMatchEnergyDelta[ip]), &error);
-  return sum / np;
+  *errorOut = error;
+  return sum;
 }
 
-void gpu_do_match_energy(long np, double *P_central, long change_beam) {
+static double gpuMatchEnergyAverageInCpuOrder(long np, double P_central) {
+  double error;
+
+  return gpuMatchEnergySumInCpuOrder(np, P_central, &error) / np;
+}
+
+static long gpuMatchEnergyProfiling = 0;
+
+static void gpuDoMatchEnergy(long np, double *P_central, long change_beam) {
 #if USE_MPI
   double **coord;
 #endif
@@ -10507,8 +10502,94 @@ void gpu_do_match_energy(long np, double *P_central, long change_beam) {
     gpuRequiredFailure("NULL central momentum pointer in gpu_do_match_energy");
 
 #if USE_MPI
-  /* do_match_energy() makes the collective calls, as on the master, which stays on the CPU; a call of our
-   * own first would pair the workers' calls with the wrong ones and hang the run */
+  /* With the particles spread over the ranks, do_match_energy() sums the count over all ranks
+   * (MPI_Allreduce) and adds each rank's Kahan sum of the momenta with KahanParallel(), and the master
+   * and any rank on the CPU make those calls.  A rank with particles on the device makes the same two
+   * calls with its own sum, made as the CPU makes it, and then moves the momenta on the device: the
+   * CPU's numbers, and the beam stays put.  Otherwise do_match_energy() does it all. */
+  if (distributedBeam && parallelStatus == trueParallel && isSlave && np > 0 && KahanPlus &&
+      !gpuMatchEnergyMpiOnCpu) {
+    double sum = 0, error = 0, totalP;
+    int64_t npLocal = np, npTotal = 0;
+    long reused = 0;
+
+    oldP = *P_central;
+    gpuCopyHostToDevice(np);
+    /* With always_change_p0 this runs after every element, and most leave the momenta alone (see the
+     * serial path below).  When this rank's momenta are, bit for bit, those of its last sum, with the
+     * same count and central momentum, its sum and error term are the same numbers, so they are taken
+     * again instead of copying the column and adding it up on one host thread (about 2.7 ms for
+     * 1,000,000 particles).  The two MPI calls are made as always, so every rank's calls still pair up,
+     * and the average is the CPU's.  ELEGANT_GPU_MATCH_ENERGY_SNAPSHOT=0 adds it up every time. */
+    if (!change_beam && gpuMatchEnergySnapshotEnabled() && gpuMatchEnergyMatchedValid &&
+        gpuMatchEnergyMatchedSumValid && gpuMatchEnergyMatchedParticles == np &&
+        gpuMatchEnergyMatchedP == oldP) {
+      int same = 0;
+      double tick = gpuMatchEnergyProfiling ? wallSeconds() : 0;
+
+      status = gpuCudaColumnSnapshotCompare(gpuBase.deviceCoord, np, (int)gpuBase.deviceStride, 5,
+                                            &same, &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("momentum matching snapshot comparison", status);
+      gpuRecordHelperKernel(milliseconds);
+      if (tick > 0)
+        gpuMatchEnergyCompareSeconds += wallSeconds() - tick;
+      if (same) {
+        sum = gpuMatchEnergyMatchedSum;
+        error = gpuMatchEnergyMatchedError;
+        reused = 1;
+        gpuMatchEnergySkippedCalls++;
+      }
+    }
+    if (!reused) {
+      double tick = gpuMatchEnergyProfiling ? wallSeconds() : 0;
+
+      gpuMatchEnergyMatchedValid = gpuMatchEnergyMatchedSumValid = 0;
+      sum = gpuMatchEnergySumInCpuOrder(np, oldP, &error);
+      if (tick > 0)
+        gpuMatchEnergySumSeconds += wallSeconds() - tick;
+    }
+    {
+      double tick = gpuMatchEnergyProfiling ? wallSeconds() : 0;
+
+      MPI_Allreduce(&npLocal, &npTotal, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+      totalP = KahanParallel(sum, error, MPI_COMM_WORLD);
+      if (tick > 0)
+        gpuMatchEnergyMpiSeconds += wallSeconds() - tick;
+    }
+    averageP = totalP / npTotal;
+    if (change_beam || fabs(averageP - oldP) / oldP > 1e-14) {
+      status = gpuCudaMatchEnergy(gpuBase.deviceCoord, np, (int)gpuBase.deviceStride,
+                                  oldP, averageP, (int)change_beam, &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("match energy update kernel", status);
+      gpuRecordHelperKernel(milliseconds);
+      gpuMarkDeviceChanged(np);
+      gpuMatchEnergyMatchedValid = gpuMatchEnergyMatchedSumValid = 0;
+      if (!change_beam)
+        *P_central = averageP;
+    } else if (!reused && gpuMatchEnergySnapshotEnabled()) {
+      /* the momenta this sum was made of, for the next call */
+      status = gpuCudaColumnSnapshotTake(gpuBase.deviceCoord, np, (int)gpuBase.deviceStride, 5,
+                                         &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("momentum matching snapshot", status);
+      gpuRecordHelperKernel(milliseconds);
+      gpuMatchEnergyMatchedParticles = np;
+      gpuMatchEnergyMatchedP = oldP;
+      gpuMatchEnergyMatchedSum = sum;
+      gpuMatchEnergyMatchedError = error;
+      gpuMatchEnergyMatchedValid = gpuMatchEnergyMatchedSumValid = 1;
+    }
+#  ifdef GPU_VERIFY
+    /* the CPU's do_match_energy() would make the collective calls a second time on this rank only, so it
+     * isn't run; the host takes the device's result, as the checks that follow compare against it */
+    forceParticlesToCpu("verify: momentum matching made on the device under MPI");
+    gpuBase.elementOnGpu = 0;
+#  endif
+    gpuRecordWallSeconds();
+    return;
+  }
   if (distributedBeam) {
     if (!do_match_energy)
       gpuRequiredFailure("CPU match-energy routine is unavailable");
@@ -10537,20 +10618,29 @@ void gpu_do_match_energy(long np, double *P_central, long change_beam) {
     if (!change_beam && gpuMatchEnergyMatchedValid && gpuMatchEnergyMatchedParticles == np &&
         gpuMatchEnergyMatchedP == oldP) {
       int same = 0;
+      double tick = gpuMatchEnergyProfiling ? wallSeconds() : 0;
 
       status = gpuCudaColumnSnapshotCompare(gpuBase.deviceCoord, np, (int)gpuBase.deviceStride, 5,
                                             &same, &milliseconds);
       if (status != 0)
         gpuFatalStatus("momentum matching snapshot comparison", status);
       gpuRecordHelperKernel(milliseconds);
+      if (tick > 0)
+        gpuMatchEnergyCompareSeconds += wallSeconds() - tick;
       if (same) {
         gpuMatchEnergySkippedCalls++;
         gpuRecordWallSeconds();
         return;
       }
     }
-    gpuMatchEnergyMatchedValid = 0;
-    averageP = gpuMatchEnergyAverageInCpuOrder(np, oldP);
+    gpuMatchEnergyMatchedValid = gpuMatchEnergyMatchedSumValid = 0;
+    {
+      double tick = gpuMatchEnergyProfiling ? wallSeconds() : 0;
+
+      averageP = gpuMatchEnergyAverageInCpuOrder(np, oldP);
+      if (tick > 0)
+        gpuMatchEnergySumSeconds += wallSeconds() - tick;
+    }
     if (change_beam || fabs(averageP - oldP) / oldP > 1e-14) {
       status = gpuCudaMatchEnergy(gpuBase.deviceCoord, np, (int)gpuBase.deviceStride,
                                   oldP, averageP, (int)change_beam, &milliseconds);
@@ -10569,6 +10659,7 @@ void gpu_do_match_energy(long np, double *P_central, long change_beam) {
       gpuMatchEnergyMatchedParticles = np;
       gpuMatchEnergyMatchedP = oldP;
       gpuMatchEnergyMatchedValid = 1;
+      gpuMatchEnergyMatchedSumValid = 0;
     }
     gpuRecordWallSeconds();
     return;
@@ -10595,6 +10686,17 @@ void gpu_do_match_energy(long np, double *P_central, long change_beam) {
   if (!change_beam && beamChanged)
     *P_central = averageP;
   gpuRecordWallSeconds();
+}
+
+void gpu_do_match_energy(long np, double *P_central, long change_beam) {
+  double started = gpuEnvFlag("ELEGANT_GPU_PROFILE_TIMING") ? wallSeconds() : 0;
+
+  gpuMatchEnergyProfiling = started > 0;
+  gpuDoMatchEnergy(np, P_central, change_beam);
+  if (started > 0) {
+    gpuMatchEnergyTotalSeconds += wallSeconds() - started;
+    gpuMatchEnergyTimedCalls++;
+  }
 }
 
 void gpu_set_central_momentum(long np, double P_new, double *P_central) {
@@ -10722,7 +10824,18 @@ void gpu_center_beam(CENTER *center, long np, long iPass, double p0) {
         for (ip = 0; ip < np; ip++)
           sum += column[ip];
       }
-      center->delta[ic] = coordinateOffset[ic] = (np > 0 ? sum / np : 0);
+#if USE_MPI
+      if (distributedBeam) {
+        /* center_beam(): the sum, then the count, over all ranks */
+        double sumTotal;
+        int64_t npLocal = np, npTotal;
+
+        MPI_Allreduce(&sum, &sumTotal, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(&npLocal, &npTotal, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+        center->delta[ic] = coordinateOffset[ic] = npTotal > 0 ? sumTotal / npTotal : 0;
+      } else
+#endif
+        center->delta[ic] = coordinateOffset[ic] = (np > 0 ? sum / np : 0);
       if (center->onceOnly)
         center->deltaSet[ic] = 1;
     } else
@@ -10747,7 +10860,19 @@ void gpu_center_beam(CENTER *center, long np, long iPass, double p0) {
       for (ip = 0; ip < np; ip++)
         tmean = KahanPlus(tmean, column[ip], &error);
     }
-    offset = tmean / np;
+#if USE_MPI
+    if (distributedBeam && !partOnMaster) {
+      /* computeTimeCoordinates(): the count, then KahanParallel(), over all ranks, made even when the
+       * offset is stored */
+      int64_t npLocal = np, npTotal = 0;
+      double tmeanTotal;
+
+      MPI_Allreduce(&npLocal, &npTotal, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+      tmeanTotal = KahanParallel(tmean, error, MPI_COMM_WORLD);
+      offset = npTotal > 0 ? tmeanTotal / npTotal : 0;
+    } else
+#endif
+      offset = tmean / np;
     if (center->deltaSet[6])
       offset = center->delta[6];
     if (np > 0) {
@@ -10770,16 +10895,43 @@ void gpu_center_beam(CENTER *center, long np, long iPass, double p0) {
 void gpu_collect_trajectory_data(double *centroid, long n_part) {
   gpu_compute_centroids(centroid, n_part);
 }
+/* matr_element_tracking()'s reference time on the first pass: the mean of s, added in particle order; with a
+ * distributed beam the workers sum the count and the sums (two MPI_Allreduce calls over the workers) and
+ * the master keeps its value */
+static void gpuMatrSReference(long np, double *sReference, const char *reason) {
+  double sum = np > 0 ? gpuCoordinateSumInCpuOrder(np, 4, reason) : 0;
+#if USE_MPI
+  if (distributedBeam) {
+    if (isSlave) {
+      double sumTotal;
+      int64_t npLocal = np, npTotal;
+
+      MPI_Allreduce(&npLocal, &npTotal, 1, MPI_INT64_T, MPI_SUM, workers);
+      MPI_Allreduce(&sum, &sumTotal, 1, MPI_DOUBLE, MPI_SUM, workers);
+      *sReference = sumTotal / npTotal;
+    }
+    return;
+  }
+#endif
+  *sReference = sum / np;
+}
+
 void gpu_matr_element_tracking(VMATRIX *M, MATR *matr, long np, double z) {
   (void)z;
 
+#if USE_MPI
+  if (np <= 0 && distributedBeam && matr && !matr->fiducialSeen) {
+    gpuMatrSReference(np, &matr->sReference, "MATR reference time");
+    matr->fiducialSeen = 1;
+  }
+#endif
   if (np <= 0)
     return;
   if (!matr) {
     gpuLaunchTrackParticles(M, np);
   } else {
     if (!matr->fiducialSeen) {
-      matr->sReference = gpuCoordinateSumInCpuOrder(np, 4, "MATR reference time") / np;
+      gpuMatrSReference(np, &matr->sReference, "MATR reference time");
       matr->fiducialSeen = 1;
     }
     gpuLaunchTrackParticlesWithSReference(M, np, 1, matr->sReference);
@@ -10789,13 +10941,19 @@ void gpu_matr_element_tracking(VMATRIX *M, MATR *matr, long np, double z) {
 void gpu_ematrix_element_tracking(VMATRIX *M, EMATRIX *matr, long np, double z, double *P_central) {
   (void)z;
 
+#if USE_MPI
+  if (np <= 0 && distributedBeam && matr && !matr->fiducialSeen) {
+    gpuMatrSReference(np, &matr->sReference, "EMATRIX reference time");
+    matr->fiducialSeen = 1;
+  }
+#endif
   if (np <= 0)
     return;
   if (!matr) {
     gpuLaunchTrackParticles(M, np);
   } else {
     if (!matr->fiducialSeen) {
-      matr->sReference = gpuCoordinateSumInCpuOrder(np, 4, "EMATRIX reference time") / np;
+      gpuMatrSReference(np, &matr->sReference, "EMATRIX reference time");
       matr->fiducialSeen = 1;
     }
     gpuLaunchTrackParticlesWithSReference(M, np, 1, matr->sReference);
@@ -11810,6 +11968,130 @@ void gpu_accumulate_beam_sums(void *sums, long n_part, double p_central, double 
   beamSums->charge = mp_charge * result.count;
   beamSums->n_part = newCount;
 }
+
+/* gpu-Pelegant with a distributed beam: Pelegant's accumulate_beam_sums1() keeps every MPI call, on every
+ * rank, and a rank whose beam is on the device takes its own share of the sums from these two passes
+ * rather than copying its beam back.  The same sums go on the device as in elegant
+ * (gpu_beam_sums_enabled(), gpu_accumulate_beam_sums()); a rank decides alone, since either way it makes
+ * the same MPI calls.  ELEGANT_GPU_ENABLE_DISTRIBUTED_BEAM_SUMS=0 keeps them on the CPU. */
+long gpu_distributed_beam_sums_enabled(void *sums, long n_part, double *timeValue,
+                                       double tMin, double tMax, int64_t startPID,
+                                       int64_t endPID, unsigned long flags) {
+#if USE_MPI
+  BEAM_SUMS *beamSums = (BEAM_SUMS *)sums;
+
+  if (!gpuEnableDistributedBeamSums || !distributedBeam || parallelStatus != trueParallel)
+    return 0;
+  if (!gpuBase.initialized || gpuBase.activeDevice < 0 || n_part <= 0)
+    return 0;
+  if (!gpuBeamSumsSupported(beamSums, timeValue, tMin, tMax, startPID, endPID, flags))
+    return 0;
+  if (!gpuOutputBeamSumsAllowed(flags) && !gpuOutputDriftReductionMinParticlesExplicit &&
+      (gpuBase.reductionOutputNeeded || beamSums->beamSums2))
+    return 0;
+  return gpuResidentParticleCountAllowed(n_part, gpuBase.reductionMinParticles) &&
+         gpuSelectDevice();
+#else
+  (void)sums;
+  (void)n_part;
+  (void)timeValue;
+  (void)tMin;
+  (void)tMax;
+  (void)startPID;
+  (void)endPID;
+  (void)flags;
+  return 0;
+#endif
+}
+
+/* This rank's particle count, coordinate and time sums, extremes (4 and 6 not yet about the centroid),
+ * and spin sums */
+void gpu_distributed_beam_sums_first(long n_part, double p_central, double *centroidSum,
+                                     long *count, double *spinCentroidSum, double *minValue,
+                                     double *maxValue, double *maxAbs) {
+  GPU_BEAM_SUM_DATA result;
+  float milliseconds = 0;
+  int status;
+  long i;
+  double started = gpuEnvFlag("ELEGANT_GPU_PROFILE_TIMING") ? wallSeconds() : 0;
+
+  gpuLastBeamSumResultValid = 0;
+  gpuCopyHostToDevice(n_part);
+  gpuEnsureBeamSumsScratch(n_part);
+  status = gpuCudaBeamSumsFirstPass(gpuBase.deviceCoord, n_part, (int)gpuBase.deviceStride,
+                                    p_central, c_mks, &result, gpuBeamSumsScratch.data,
+                                    &milliseconds);
+  if (status != 0)
+    gpuFatalStatus("distributed beam sums reduction kernel", status);
+  gpuRecordReductionKernel(milliseconds);
+  if (result.count != n_part)
+    gpuRequiredFailure("distributed beam sums particle count mismatch");
+  *count = (long)result.count;
+  for (i = 0; i < 7; i++) {
+    centroidSum[i] = result.centroidSum[i];
+    minValue[i] = result.min[i];
+    maxValue[i] = result.max[i];
+    maxAbs[i] = result.maxabs[i];
+  }
+  if (spinCoordOffset && spinCentroidSum) {
+    double spinProductSum[6];
+    status = gpuCudaSpinSums(gpuBase.deviceCoord, n_part, (int)gpuBase.deviceStride, (int)spinCoordOffset,
+                             spinCentroidSum, spinProductSum, &milliseconds);
+    if (status != 0)
+      gpuFatalStatus("distributed spin sums reduction kernel", status);
+    gpuRecordReductionKernel(milliseconds);
+  }
+  if (started > 0) {
+    gpuDistributedSumsFirstSeconds += wallSeconds() - started;
+    gpuDistributedSumsSpanStart = started;
+  }
+  gpuRecordWallSeconds();
+}
+
+/* This rank's sums of products about the whole beam's centroid, in Pelegant's Sij_p order (i <= j, row by
+ * row); with BEAM_SUMS_SPARSE the products Pelegant skips are 0.  Uses the times the first pass left. */
+void gpu_distributed_beam_sums_centered(long n_part, double p_central, const double *centroid,
+                                        unsigned long flags, double *Sij) {
+  static const short sparse[7][7] = {
+    {1, 1, 0, 0, 0, 1, 0},
+    {0, 1, 0, 0, 0, 1, 0},
+    {0, 0, 1, 1, 0, 1, 0},
+    {0, 0, 0, 1, 0, 1, 0},
+    {0, 0, 0, 0, 1, 1, 1},
+    {0, 0, 0, 0, 0, 1, 0},
+    {0, 0, 0, 0, 0, 0, 1}};
+  GPU_BEAM_SUM_DATA centeredResult;
+  unsigned int productMask = 0;
+  float milliseconds = 0;
+  int status;
+  long i, j;
+  double started = gpuEnvFlag("ELEGANT_GPU_PROFILE_TIMING") ? wallSeconds() : 0;
+
+  for (i = 0; i < 7; i++)
+    for (j = i; j < 7; j++)
+      if (!(flags & BEAM_SUMS_SPARSE) || sparse[i][j])
+        productMask |= 1U << gpuUpperTriangularIndex(i, j);
+  status = gpuCudaBeamSumsCenteredPass(gpuBase.deviceCoord, n_part, (int)gpuBase.deviceStride,
+                                       p_central, c_mks, centroid, productMask, &centeredResult,
+                                       gpuBeamSumsScratch.data, &milliseconds);
+  if (status != 0)
+    gpuFatalStatus("distributed centered beam sums reduction kernel", status);
+  gpuRecordReductionKernel(milliseconds);
+  if (centeredResult.count != n_part)
+    gpuRequiredFailure("distributed centered beam sums particle count mismatch");
+  for (i = 0; i < 28; i++)
+    Sij[i] = (productMask & (1U << i)) ? centeredResult.productSum[i] : 0;
+  if (started > 0) {
+    double now = wallSeconds();
+    gpuDistributedSumsCenteredSeconds += now - started;
+    if (gpuDistributedSumsSpanStart > 0)
+      gpuDistributedSumsSpanSeconds += now - gpuDistributedSumsSpanStart;
+    gpuDistributedSumsSpanStart = 0;
+    gpuDistributedSumsTimedCalls++;
+  }
+  gpuRecordWallSeconds();
+}
+
 long gpu_csr_csbend_wake_available(long nParticles, long nBins) {
   if (!gpuEnableCsrTracking)
     return 0;
@@ -11942,14 +12224,8 @@ long gpu_csr_csbend_resident_available(void *csbend0, long nParticles,
                                        long nBins) {
   CSRCSBEND *csbend = (CSRCSBEND *)csbend0;
 
-#if USE_MPI
-  /* csbend.c builds its CUDA CSR steps only without MPI, so the device entry would run the CPU's
-   * steps on a host copy that may be stale */
-  (void)csbend;
-  (void)nParticles;
-  (void)nBins;
-  return 0;
-#else
+  /* Since November 19, 2026 also in gpu-Pelegant: csbend.c's routine keeps its collective calls, and
+   * the device's time range makes find_global_min_max()'s (gpu_prepare_csbend_csr_histogram_device()) */
   if (!gpuEnableCsrResident)
     return 0;
   if (!csbend || !csbend->csr || csbend->backtrack || csbend->useMatrix ||
@@ -11964,7 +12240,6 @@ long gpu_csr_csbend_resident_available(void *csbend0, long nParticles,
       strcmp(csbend->derbenevCriterionMode, "disable") != 0)
     return 0;
   return gpu_csr_csbend_wake_available(nParticles, nBins);
-#endif
 }
 
 long gpu_csr_csbend_resident_begin(double *beta0, long nParticles) {
@@ -12002,6 +12277,7 @@ long gpu_prepare_csbend_csr_histogram_device(double *lower, double *upper,
   float milliseconds = 0;
   int status;
   long startedWallTimer = 0;
+  long rangeShared = 0; /* the range is over all ranks (a distributed beam in gpu-Pelegant) */
   (void)Po;
 
   if (!gpuEnableCsrResident || !gpuBase.deviceCurrent ||
@@ -12034,7 +12310,22 @@ long gpu_prepare_csbend_csr_histogram_device(double *lower, double *upper,
     gpuFatalStatus("CSRCSBEND resident ct-range reduction kernel", status);
   gpuRecordReductionKernel(milliseconds);
 
-  if (range.count <= 0 || range.min == DBL_MAX || range.max == -DBL_MAX) {
+#if USE_MPI
+  if (distributedBeam)
+    rangeShared = 1;
+  if (rangeShared) {
+    /* prepareParticleCoordinateHistogram()'s find_global_min_max(): this rank's range of the finite
+     * values, then the range over all ranks.  The CPU finds the range only once, so from here on this
+     * function doesn't send csbend.c back to binParticleCoordinate(): it returns a count, and a caller
+     * whose device then can't bin bins on the host in this range (binParticleCoordinateInRange()). */
+    if (range.count <= 0) {
+      range.min = DBL_MAX;
+      range.max = -DBL_MAX;
+    }
+    find_global_min_max(&range.min, &range.max, nParticles, MPI_COMM_WORLD);
+  }
+#endif
+  if ((!rangeShared && range.count <= 0) || range.min == DBL_MAX || range.max == -DBL_MAX) {
     *lower = -sqrt(DBL_MAX);
     *upper = sqrt(DBL_MAX);
     *binSize = 0;
@@ -12054,12 +12345,12 @@ long gpu_prepare_csbend_csr_histogram_device(double *lower, double *upper,
   }
   if (*binSize > 0)
     *bins = (*upper - *lower) / (*binSize);
-  if (*bins < 2) {
+  if (!rangeShared && *bins < 2) {
     if (startedWallTimer)
       gpuRecordWallSeconds();
     return -1;
   }
-  if (!gpuBase.requiredMode && gpuBase.csrMinBins > 0 &&
+  if (!rangeShared && !gpuBase.requiredMode && gpuBase.csrMinBins > 0 &&
       *bins < gpuBase.csrMinBins) {
     if (startedWallTimer)
       gpuRecordWallSeconds();
@@ -12069,7 +12360,7 @@ long gpu_prepare_csbend_csr_histogram_device(double *lower, double *upper,
 
   if (startedWallTimer)
     gpuRecordWallSeconds();
-  return range.count;
+  return range.count > 0 ? range.count : 0;
 }
 
 long gpu_compute_csbend_csr_histogram_device(double *ctHist,
@@ -13372,14 +13663,26 @@ long gpu_track_through_driftCSR(long np, void *csrDrift0, double Po,
     gpuUnsupported("gpu_track_through_driftCSR");
     return 0;
   }
-#if !USE_MPI
+#if USE_MPI
+  /* with a distributed beam csbend.c's routine sums the particle count over all ranks on every call,
+   * so it always runs, with its loops over particles on the device; without a wake it drifts there
+   * (gpu_csr_drift_plain()) */
+  if (distributedBeam) {
+    if (!track_through_driftCSR_cuda_resident_entry) {
+      gpuUnsupported("gpu_track_through_driftCSR");
+      return 0;
+    }
+    return track_through_driftCSR_cuda_resident_entry(gpuBase.coord, np, csrDrift, Po, accepted,
+                                                      zStart, revolutionLength, (CHARGE *)charge,
+                                                      rootname);
+  }
+#endif
   /* with a wake to apply, csbend.c's routine runs with its particle loops on the device */
   if (csrDrift->csr && track_through_driftCSR_cuda_resident_entry && csrDriftHasWakeToApply &&
       csrDriftHasWakeToApply(csrDrift, np))
     return track_through_driftCSR_cuda_resident_entry(gpuBase.coord, np, csrDrift, Po, accepted,
                                                       zStart, revolutionLength, (CHARGE *)charge,
                                                       rootname);
-#endif
   (void)Po;
   (void)accepted;
   (void)zStart;
@@ -13391,6 +13694,15 @@ long gpu_track_through_driftCSR(long np, void *csrDrift0, double Po,
   else
     gpu_exactDrift(np, csrDrift->length);
   return np;
+}
+
+/* track_through_driftCSR() with nothing to apply but a drift, for a device rank under MPI, which
+ * comes there for the particle count's MPI_Allreduce: the drift above, on the device */
+void gpu_csr_drift_plain(long np, long linearOptics, double length) {
+  if (linearOptics)
+    gpu_linearDrift(np, length);
+  else
+    gpu_exactDrift(np, length);
 }
 void gpu_addCorrectorRadiationKick() { gpuUnsupported("gpu_addCorrectorRadiationKick"); }
 
@@ -14840,6 +15152,11 @@ long gpu_track_lsrmdltr(long nParticles, void *field, double pCentral) {
   long failedCount = 0;
   int status;
 
+#if USE_MPI
+  /* with no particles here the CPU's motion() makes findFiducialTime()'s and its own collective calls */
+  if (distributedBeam && nParticles <= 0)
+    return 0;
+#endif
   if (nParticles <= 0)
     return 1;
   if (!lsr)
@@ -14915,6 +15232,13 @@ long gpu_track_lsrmdltr(long nParticles, void *field, double pCentral) {
       gpuFatalStatus("LSRMDLTR CUDA kernel", status);
   }
   if (failedCount) {
+#if USE_MPI
+    /* the CPU's motion() would find the fiducial time again, a second set of collective calls on this rank
+     * only.  Only a pathological particle gets here (over 4 N_STEPS + 1000 integration steps). */
+    if (distributedBeam)
+      gpuRequiredFailure("LSRMDLTR device integration failed for a particle under MPI; rerun with "
+                         "ELEGANT_GPU_ENABLE_LSRMDLTR=0");
+#endif
     status = gpuCudaLsrmdltrRestore(gpuBase.deviceCoord, 0, nParticles * gpuBase.deviceStride);
     if (status != 0)
       gpuFatalStatus("LSRMDLTR coordinate restore", status);
@@ -14926,6 +15250,14 @@ long gpu_track_lsrmdltr(long nParticles, void *field, double pCentral) {
     if (xMotionCenterMemory < 0)
       xMotionCenterMemory = rpn_create_mem((char *)"xMotionCenter", 0);
     rpn_store((xRange0[1] + xRange0[0]) / 2, NULL, xMotionCenterMemory);
+#if USE_MPI
+    /* motion()'s closing Allreduce of the particle count (LSRMDLTR never changes p0) */
+    if (distributedBeam) {
+      int64_t npLocal = nParticles, npTotal = 0;
+
+      MPI_Allreduce(&npLocal, &npTotal, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+    }
+#endif
   }
   gpuRecordWallSeconds();
   return failedCount == 0;
@@ -14954,6 +15286,12 @@ static double *gpuMotionTableAppend(double **tables, long *capacity, long *value
 
 /* gpu_track_motion()'s way back to the CPU: the element as it was before motion()'s set-up */
 static long gpuMotionCpuAfterAll(void *field, const void *elementBefore, long size) {
+#if USE_MPI
+  /* The set-up has made select_fiducial()'s collective calls, so the CPU's motion() must not select
+   * again: it keeps the element as set up (the same fiducial particle and quantities). */
+  if (distributedBeam)
+    return -1;
+#endif
   memcpy(field, elementBefore, size);
   return -1;
 }
@@ -14981,6 +15319,11 @@ long gpu_track_motion(double **coord, double **accepted, long nParticles, void *
   int status;
 
   *changeP0 = 0;
+#if USE_MPI
+  /* with no particles here the CPU's motion() makes every collective call */
+  if (distributedBeam && nParticles <= 0)
+    return -1;
+#endif
   if (nParticles <= 0)
     return nParticles;
   if (!field || !motionGpuSetup || coord != gpuBase.coord)
@@ -15012,9 +15355,8 @@ long gpu_track_motion(double **coord, double **accepted, long nParticles, void *
   if (needFiducial)
     part = copyParticlesToCpuReadOnly("motion() fiducial particle");
   if (!motionGpuSetup(part, nParticles, field, type, *pCentral, zStart, &setup) || setup.integratorCode != 2) {
-    memcpy(field, elementBefore, size);
     gpuRecordWallSeconds();
-    return -1;
+    return gpuMotionCpuAfterAll(field, elementBefore, size);
   }
   memset(&data, 0, sizeof(data));
   data.kscale = setup.kscale;
@@ -15241,12 +15583,26 @@ long gpu_track_motion(double **coord, double **accepted, long nParticles, void *
   }
   gpuMarkDeviceChanged(nLeft);
   *changeP0 = setup.changeP0;
+#if USE_MPI
+  /* motion() ends with an Allreduce of the particle count over all ranks, then matches the momentum when
+   * that count isn't 0.  The verify build doesn't run the CPU's motion() again here (do_tracking.c), as
+   * it would make those calls twice on this rank. */
+  if (distributedBeam) {
+    int64_t npLocal = nParticles, npTotal = 0;
+
+    MPI_Allreduce(&npLocal, &npTotal, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+    if (setup.changeP0 && npTotal != 0)
+      gpu_do_match_energy(nParticles, pCentral, 0);
+  } else
+#endif
+  {
 #ifndef GPU_VERIFY
   /* motion() matches the central momentum to all the particles it was given, those it lost included, before
    * their rows are recorded; the verify build does this after the CPU's motion() */
   if (setup.changeP0)
     gpu_do_match_energy(nParticles, pCentral, 0);
 #endif
+  }
   if (lostCount)
     gpuCopyApertureLossRowsToHost(nLeft, nParticles, "motion() lost particles");
   gpuRecordWallSeconds();
@@ -15683,6 +16039,123 @@ static void gpuLscAdvanceCpuShadow(double **part, double *time, long *pbin,
 }
 #endif
 
+#if USE_MPI
+/* gpu-Pelegant's LSCDRIFT: track_through_lscdrift()'s steps with its collective calls.  Each step's beam
+ * statistics are the CPU's, from a read-only copy of this rank's particles and the CPU's own code:
+ * the time range over all ranks (find_global_min_max()), the histogram summed over the workers, the
+ * peak current over all ranks, rms_emittance_p() and the beam momentum's two sums.  The device kicks and
+ * drifts.  A step with no time spread (the CPU can't bin, so it kicks nothing) is the CPU's loop on
+ * the host. */
+static void gpuTrackLscdriftMpi(long np0, LSCDRIFT *lsc, double Po, CHARGE *charge) {
+  static double *Itime = NULL, *Ifreq = NULL, *Vtime = NULL, *time = NULL, *buffer = NULL;
+  static long *pbin = NULL, maxBins = 0, maxParticles = 0;
+  GPU_LSC_DATA data;
+  double **coord, lengthLeft, length, tmin, tmax, dt, Imin, Imax, S11, S33, beamRadius, pBeam, kSC;
+  double deltaSum, deltaSumLocal;
+  int64_t npLocal = np0, npTotal = 0, count, countLocal, ip;
+  long nb = lsc->bins, ib;
+  short kickMode = 0;
+  float milliseconds = 0;
+  int status;
+
+  if (!charge)
+    bombElegant("No charge defined for LSC.  Insert a CHARGE element in the beamline.", NULL);
+  if (nb > maxBins) {
+    maxBins = nb;
+    Itime = trealloc(Itime, 2 * sizeof(*Itime) * (maxBins + 1));
+    Ifreq = trealloc(Ifreq, 2 * sizeof(*Ifreq) * (maxBins + 1));
+    Vtime = trealloc(Vtime, 2 * sizeof(*Vtime) * (maxBins + 1));
+    buffer = trealloc(buffer, sizeof(*buffer) * maxBins);
+  }
+  if (np0 > maxParticles) {
+    maxParticles = np0;
+    time = trealloc(time, sizeof(*time) * maxParticles);
+    pbin = trealloc(pbin, sizeof(*pbin) * maxParticles);
+  }
+  gpuEnsureLscScratch(nb);
+  MPI_Allreduce(&npLocal, &npTotal, 1, MPI_INT64_T, MPI_SUM, workers);
+  if ((lengthLeft = fabs(lsc->length)) == 0) {
+    lengthLeft = fabs(lsc->lEffective);
+    kickMode = 1;
+  }
+  while (lengthLeft > 0) {
+    coord = copyParticlesToCpuReadOnly("LSCDRIFT beam statistics over MPI ranks");
+    computeTimeCoordinatesOnly(time, Po, coord, np0);
+    find_min_max(&tmin, &tmax, time, np0);
+    find_global_min_max(&tmin, &tmax, nb, MPI_COMM_WORLD);
+    dt = (tmax - tmin) / (nb - 3);
+    binTimeDistribution(Itime, pbin, tmin, dt, nb, time, coord, Po, np0);
+    MPI_Allreduce(Itime, buffer, nb, MPI_DOUBLE, MPI_SUM, workers);
+    memcpy(Itime, buffer, sizeof(double) * nb);
+    if (lsc->smoothing)
+      gpuSmoothWakeHistogram(Itime, nb, lsc->SGOrder, lsc->SGHalfWidth, "LSCDRIFT", NULL);
+    find_min_max(&Imin, &Imax, Itime, nb);
+    find_global_min_max(&Imin, &Imax, nb, MPI_COMM_WORLD);
+    Imax *= charge->macroParticleCharge / dt;
+    rms_emittance_p(coord, 0, 2, np0, &S11, NULL, &S33, NULL, NULL, NULL);
+    if ((beamRadius = (sqrt(S11) + sqrt(S33)) / 2 * lsc->radiusFactor) == 0) {
+      printf("Error: beam radius is zero in LSCDRIFT: S11=%le, S33=%le, RADIUS_FACTOR=%le\n",
+             S11, S33, lsc->radiusFactor);
+      exitElegant(1);
+    }
+    /* lscBeamMomentum() */
+    deltaSumLocal = 0;
+    countLocal = 0;
+    for (ip = 0; ip < np0; ip++) {
+      if (pbin[ip] < 0)
+        continue;
+      deltaSumLocal += coord[ip][5];
+      countLocal++;
+    }
+    MPI_Allreduce(&deltaSumLocal, &deltaSum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(&countLocal, &count, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+    pBeam = count ? Po * (1 + deltaSum / count) : Po;
+    kSC = 2 / beamRadius * sqrt(Imax / ipow3(pBeam) / 17045.0);
+    length = 0.1 / kSC;
+    if (length > lengthLeft || kickMode)
+      length = lengthLeft;
+    if (!(dt > 0)) {
+      /* the CPU's kick (nothing is binned, so the voltage isn't read) and drift, on the host */
+      memset(Vtime, 0, 2 * sizeof(*Vtime) * (nb + 1));
+      coord = forceParticlesToCpu("LSCDRIFT with no time spread under MPI");
+      applyLongitudinalWakeKicks(coord, time, pbin, np0, Po, Vtime, nb, tmin, dt, lsc->interpolate);
+      if (!kickMode)
+        for (ib = 0; ib < np0; ib++) {
+          coord[ib][4] += length * sqrt(1 + sqr(coord[ib][1]) + sqr(coord[ib][3])) * (lsc->backtrack ? -1 : 1);
+          coord[ib][0] += length * coord[ib][1] * (lsc->backtrack ? -1 : 1);
+          coord[ib][2] += length * coord[ib][3] * (lsc->backtrack ? -1 : 1);
+        }
+      gpuMarkHostWillChange();
+    } else {
+      gpuLscComputeVoltage(Vtime, Ifreq, Itime, nb, dt, length, beamRadius, charge->macroParticleCharge,
+                           lsc->backtrack, pBeam, lsc->lowFrequencyCutoff0, lsc->lowFrequencyCutoff1,
+                           lsc->highFrequencyCutoff0, lsc->highFrequencyCutoff1);
+      memset(&data, 0, sizeof(data));
+      data.bins = nb;
+      data.interpolate = lsc->interpolate ? 1 : 0;
+      data.doDrift = kickMode ? 0 : 1;
+      data.backtrack = lsc->backtrack ? 1 : 0;
+      data.tmin = tmin;
+      data.dt = dt;
+      data.pCentral = Po;
+      data.particleMassMV = particleMassMV;
+      data.particleRelSign = particleRelSign;
+      data.cMks = c_mks;
+      data.length = length;
+      gpuCopyHostToDevice(np0);
+      milliseconds = 0;
+      status = gpuCudaLscApplyKickAndDrift(gpuBase.deviceCoord, np0, (int)gpuBase.deviceStride, &data, Vtime,
+                                           gpuLscScratch.vtime, &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("LSCDRIFT CUDA kick/drift kernel", status);
+      gpuRecordLscKernel(milliseconds);
+      gpuMarkDeviceChanged(np0);
+    }
+    lengthLeft -= length;
+  }
+}
+#endif
+
 void gpu_track_through_lscdrift(long np0, void *lsc0, double Po, void *charge0) {
   LSCDRIFT *lsc = (LSCDRIFT *)lsc0;
   CHARGE *charge = (CHARGE *)charge0;
@@ -15708,6 +16181,16 @@ void gpu_track_through_lscdrift(long np0, void *lsc0, double Po, void *charge0) 
   unsigned long count;
 #endif
 
+#if USE_MPI
+  /* with no particles here the CPU routine makes every collective call */
+  if (distributedBeam && np0 <= 0 && lsc) {
+    if (!track_through_lscdrift)
+      gpuRequiredFailure("CPU LSCDRIFT routine is unavailable");
+    gpuBase.elementOnGpu = 0;
+    track_through_lscdrift(forceParticlesToCpu("LSCDRIFT with no particles under MPI"), np0, lsc, Po, charge);
+    return;
+  }
+#endif
   if (np0 <= 0)
     return;
   if (!lsc)
@@ -15728,6 +16211,14 @@ void gpu_track_through_lscdrift(long np0, void *lsc0, double Po, void *charge0) 
   if (!charge)
     bombElegant("No charge defined for LSC.  Insert a CHARGE element in the beamline.", NULL);
   gpuBase.gpuStandaloneLscCount++;
+#if USE_MPI
+  if (distributedBeam) {
+    startGpuTimer();
+    gpuTrackLscdriftMpi(np0, lsc, Po, charge);
+    gpuRecordWallSeconds();
+    return;
+  }
+#endif
 
   nb = lsc->bins;
   gpuEnsureLscScratch(nb);
@@ -16627,12 +17118,10 @@ typedef struct GPU_CONTOUR_CACHE_ENTRY {
 static GPU_CONTOUR_CACHE_ENTRY gpuContourCache[GPU_CONTOUR_CACHE_SIZE];
 static unsigned long gpuContourCacheClock = 0, gpuContourCachePinned = 0;
 
-#if !USE_MPI
 /* Until the next call with 0, contours packed from now on stay on the device */
 static void gpuPinApertureContours(long pin) {
   gpuContourCachePinned = pin ? ++gpuContourCacheClock : 0;
 }
-#endif
 
 static GPU_CONTOUR_CACHE_ENTRY *gpuUploadApertureContour(APCONTOUR *apContour) {
   GPU_CONTOUR_CACHE_ENTRY *entry = NULL;
@@ -19189,7 +19678,8 @@ static long gpuPackKickMapTracking(GPU_KICKMAP_DATA *data, KICKMAP *map,
   data->ymin = map->ymin;
   data->dxg = map->dxg;
   data->dyg = map->dyg;
-  data->kickScale = map->factor * kickSign / map->nKicks;
+  data->factor = map->factor;
+  data->kickSign = kickSign;
   data->pRef = pRef;
   if (map->synchRad)
     data->radCoef =
@@ -19233,9 +19723,10 @@ static long gpuPackUndulatorKickMapTracking(GPU_KICKMAP_DATA *data,
   data->ymin = map->ymin;
   data->dxg = map->dxg;
   data->dyg = map->dyg;
-  data->kickScale = sqr(map->fieldFactor * eomc / pRef) * kickSign;
-  if (!map->singlePeriodMap)
-    data->kickScale /= map->nKicks;
+  data->fieldFactor = map->fieldFactor;
+  data->eomc = eomc;
+  data->kickSign = kickSign;
+  data->singlePeriodMap = map->singlePeriodMap ? 1 : 0;
   data->pRef = pRef;
   if (map->synchRad) {
     double I1 = 0, I2 = 0, I3 = 0, I4 = 0, I5 = 0;
@@ -19738,6 +20229,45 @@ static long gpuBunchedWakePlan(long np, long bunchedBeamMode,
   return GPU_BUNCHED_WAKE_TRACK;
 }
 
+/* This rank's sum of one coordinate; gpu-Pelegant hands it to the CPU code's Allreduce */
+double gpu_tfeedback_pickup_sum(long np, long coordinate) {
+  double sum;
+
+  if (np <= 0)
+    return 0;
+  if (coordinate < 0 || coordinate > 5)
+    gpuRequiredFailure("invalid TFBPICKUP CUDA coordinate");
+  startGpuTimer();
+  sum = gpuCoordinateSumOnDevice(np, coordinate);
+#ifdef GPU_VERIFY
+  if (gpuBase.verifyMode) {
+    double **coord = copyParticlesToCpuReadOnly(
+      "TFBPICKUP sum verification input");
+    double cpuSum = 0, absDiff, relDiff, cpuScale = 0;
+    long ip;
+    for (ip = 0; ip < np; ip++) {
+      cpuSum += coord[ip][coordinate];
+      cpuScale += fabs(coord[ip][coordinate]);
+    }
+    /* the sum of a centered coordinate can cancel to near 0: compare against the sum of magnitudes */
+    if (!gpuValuesClose(
+          cpuSum, sum,
+          gpuEnvDouble("ELEGANT_GPU_TFEEDBACK_COMPARE_ABS", 1e-15) + 1e-12 * cpuScale,
+          gpuEnvDouble("ELEGANT_GPU_TFEEDBACK_COMPARE_REL", 1e-9),
+          &absDiff, &relDiff)) {
+      fprintf(stderr,
+              "elegant CUDA VERIFY mismatch for TFBPICKUP sum: CPU=%.17g GPU=%.17g abs=%.3e rel=%.3e\n",
+              cpuSum, sum, absDiff, relDiff);
+      gpuRequiredFailure("TFBPICKUP CUDA sum verification failed");
+    }
+    if (gpuVerbose)
+      fprintf(stderr, "elegant CUDA VERIFY passed for TFBPICKUP sum: %ld particles\n", np);
+  }
+#endif
+  gpuRecordWallSeconds();
+  return sum;
+}
+
 double gpu_tfeedback_pickup_average(long np, long coordinate) {
   double average;
 
@@ -19824,7 +20354,13 @@ long gpu_rfmode_single_bunch_supported(long np, long bunchedBeamMode,
   return action == GPU_BUNCHED_WAKE_TRACK && plan.nBuckets == 1;
 }
 
-double gpu_rfmode_time_mean(long np, double pCentral) {
+#ifdef GPU_VERIFY
+static double gpuRfmodeCpuTime(const double *part, double pCentral);
+#endif
+
+/* This rank's sum of the particles' arrival times, added on the host in particle order as the CPU's
+ * loop does.  gpu-Pelegant hands it to the CPU code's Allreduce over the workers. */
+double gpu_rfmode_time_sum(long np, double pCentral) {
   double sum = 0;
   float kernelMilliseconds = 0, transferMilliseconds = 0;
   int status;
@@ -19853,8 +20389,148 @@ double gpu_rfmode_time_mean(long np, double pCentral) {
                         transferMilliseconds);
   for (ip = 0; ip < np; ip++)
     sum += gpuRfmodeHostTime[ip];
+#ifdef GPU_VERIFY
+  if (gpuBase.verifyMode) {
+    double **coord = copyParticlesToCpuReadOnly("RFMODE time-sum verification input");
+    double cpuSum = 0, absDiff, relDiff;
+    for (ip = 0; ip < np; ip++)
+      cpuSum += gpuRfmodeCpuTime(coord[ip], pCentral);
+    if (!gpuValuesClose(cpuSum, sum,
+                        gpuEnvDouble("ELEGANT_GPU_RFMODE_TIME_COMPARE_ABS", 1e-18),
+                        gpuEnvDouble("ELEGANT_GPU_RFMODE_TIME_COMPARE_REL", 1e-12),
+                        &absDiff, &relDiff)) {
+      fprintf(stderr,
+              "elegant CUDA VERIFY mismatch for RFMODE time sum: CPU=%.17g GPU=%.17g abs=%.3e rel=%.3e\n",
+              cpuSum, sum, absDiff, relDiff);
+      gpuRequiredFailure("RFMODE time-sum CUDA verification failed");
+    }
+    if (gpuVerbose)
+      fprintf(stderr, "elegant CUDA VERIFY passed for RFMODE time sum: %ld particles\n", np);
+  }
+#endif
   gpuRecordWallSeconds();
-  return sum / np;
+  return sum;
+}
+
+double gpu_rfmode_time_mean(long np, double pCentral) {
+  if (np <= 0)
+    return 0;
+  return gpu_rfmode_time_sum(np, pCentral) / np;
+}
+
+/* gpu-Pelegant: does this rank track an RFMODE, FRFMODE, TRFMODE, FTRFMODE, TFBPICKUP or TFBDRIVER on
+ * the device, as one bunch?  Every rank calls it, on the device or not.  With bunch IDs,
+ * index_bunch_assignments() finds the bunch range with two Allreduce calls over the workers; a device
+ * rank skips that function, so each worker makes the same two calls here, with its range from the
+ * device or the host.  When the whole beam is one bunch, *idSlotsPerBunch becomes 0, which gives the
+ * ranks that call index_bunch_assignments() the same one-bunch assignment without its calls.  With
+ * more bunches, or none, every rank takes the CPU path and index_bunch_assignments() makes them.
+ * index_bunch_assignments() also ends with a barrier over the workers, bunch IDs or not, so a rank that
+ * returns 1 here, and so skips it, makes that barrier here.  What decides whether the calls are made
+ * (the element's switch, its bunched-beam mode, the run's settings) is the same on every rank; whether
+ * this rank's particles are on the device is not.  A rank that has lost all its particles stays on the
+ * CPU while the others use the device (feature case mpi-rank-loses-all-bunched). */
+long gpu_mpi_one_bunch_on_device(long elementType, long bunchedBeamMode, long np,
+                                 double **part, long *idSlotsPerBunch) {
+#if !USE_MPI
+  (void)elementType;
+  (void)bunchedBeamMode;
+  (void)np;
+  (void)part;
+  (void)idSlotsPerBunch;
+  return 0;
+#else
+  long enabled, onDevice, ibMin = LONG_MAX, ibMax = LONG_MIN, ibMinGlobal, ibMaxGlobal;
+
+  switch (elementType) {
+  case T_RFMODE:
+    enabled = gpuEnableRfmode && bunchedBeamMode == 1;
+    break;
+  case T_FRFMODE:
+    enabled = gpuEnableFrfmode && bunchedBeamMode == 1;
+    break;
+  case T_TRFMODE:
+    enabled = gpuEnableTrfmode && bunchedBeamMode == 1;
+    break;
+  case T_FTRFMODE:
+    enabled = gpuEnableFtrfmode && bunchedBeamMode == 1;
+    break;
+  case T_TFBPICKUP:
+  case T_TFBDRIVER:
+    enabled = gpuEnableTfeedback;
+    break;
+  case T_WAKE:
+  case T_TRWAKE:
+  case T_CWAKE:
+    /* Until CPU fixes 19 and 22 are committed (elegant-CPU-bugs-and-fixes.md), these stay on the CPU with a
+     * distributed beam: gpu_track_through_wake_mpi(), gpu_track_through_trwake_mpi() and
+     * gpu_track_through_cwake_mpi() make the collective calls of the fixed routines (computeBunchTimeMeans_p(),
+     * and the sums of a worker with none of a bunch), and a rank on the CPU, one that has lost its particles
+     * for example, makes this elegant's, which have neither.  Restore gpuEnableWakeTrackingDrift (WAKE,
+     * TRWAKE) and gpuEnableCombinedWake (CWAKE) with those fixes. */
+    enabled = 0;
+    break;
+  case T_IMPEDANCE:
+  case T_ZLONGIT:
+  case T_ZTRANSVERSE:
+    enabled = gpuEnableCombinedWake;
+    break;
+  default:
+    enabled = 0;
+    break;
+  }
+  if (!enabled || !distributedBeam || !isSlave || partOnMaster || !idSlotsPerBunch)
+    return 0;
+  onDevice = getElementOnGpu() && np > 0;
+  if (trajectoryTracking || *idSlotsPerBunch <= 0) {
+    if (onDevice)
+      MPI_Barrier(workers); /* index_bunch_assignments()'s closing barrier */
+    return onDevice;
+  }
+  if (np > 0) {
+    GPU_LONG_MIN_MAX_DATA range;
+    long fromDevice = 0;
+
+    if (onDevice && bunchIndex < totalPropertiesPerParticle) {
+      float milliseconds = 0;
+      int status;
+
+      memset(&range, 0, sizeof(range));
+      startGpuTimer();
+      gpuCopyHostToDevice(np);
+      status = gpuCudaLongMinMax(gpuBase.deviceCoord, np, (int)gpuBase.deviceStride, bunchIndex,
+                                 &range, &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("bunch-index reduction kernel", status);
+      gpuRecordReductionKernel(milliseconds);
+      gpuRecordWallSeconds();
+      if (range.count == np) {
+        ibMin = range.min;
+        ibMax = range.max;
+        fromDevice = 1;
+      }
+    }
+    if (!fromDevice) {
+      double **coord = getElementOnGpu() ? copyParticlesToCpuReadOnly("bunch-index range") : part;
+      long ip, ib;
+      for (ip = 0; ip < np; ip++) {
+        ib = coord[ip][bunchIndex];
+        if (ib < ibMin)
+          ibMin = ib;
+        if (ib > ibMax)
+          ibMax = ib;
+      }
+    }
+  }
+  MPI_Allreduce(&ibMin, &ibMinGlobal, 1, MPI_LONG, MPI_MIN, workers);
+  MPI_Allreduce(&ibMax, &ibMaxGlobal, 1, MPI_LONG, MPI_MAX, workers);
+  if (ibMinGlobal == LONG_MAX || ibMaxGlobal == LONG_MIN || ibMaxGlobal != ibMinGlobal)
+    return 0;
+  *idSlotsPerBunch = 0;
+  if (onDevice)
+    MPI_Barrier(workers); /* index_bunch_assignments()'s closing barrier */
+  return onDevice;
+#endif
 }
 
 #ifdef GPU_VERIFY
@@ -21098,6 +21774,144 @@ static long gpuTrackCwakeBucket(
   return 1;
 }
 
+#if USE_MPI
+/* gpu-Pelegant's IMPEDANCE voltages: track_through_impedance() sums over the workers only the bins between
+ * the bunch's ends (offset, length), for each histogram it uses, then makes the voltages as
+ * gpuImpedanceHostVoltage() does */
+typedef struct {
+  GPU_IMPEDANCE_HOST_VOLTAGE serial;
+  long offset, length;
+} GPU_IMPEDANCE_MPI_VOLTAGE;
+
+static void gpuImpedanceMpiHostVoltage(const double *histogram, double *voltage, void *context0) {
+  GPU_IMPEDANCE_MPI_VOLTAGE *context = (GPU_IMPEDANCE_MPI_VOLTAGE *)context0;
+  IMPEDANCE *imp = context->serial.imp;
+  long nb = context->serial.data->bins, hi;
+  long need[3];
+  double *summed, *buffer;
+
+  need[0] = imp->enabled[IMPEDANCE_ZL] || imp->enabled[IMPEDANCE_ZXQ] || imp->enabled[IMPEDANCE_ZYQ];
+  need[1] = imp->enabled[IMPEDANCE_ZXD];
+  need[2] = imp->enabled[IMPEDANCE_ZYD];
+  if (!(summed = (double *)malloc(sizeof(double) * 3 * nb)) ||
+      !(buffer = (double *)malloc(sizeof(double) * (context->length > 0 ? context->length : 1))))
+    gpuRequiredFailure("unable to allocate the IMPEDANCE MPI histograms");
+  memcpy(summed, histogram, sizeof(double) * 3 * nb);
+  for (hi = 0; hi < 3; hi++) {
+    if (!need[hi])
+      continue;
+    MPI_Allreduce(summed + hi * nb + context->offset, buffer, context->length, MPI_DOUBLE, MPI_SUM, workers);
+    memcpy(summed + hi * nb + context->offset, buffer, sizeof(double) * context->length);
+  }
+  gpuImpedanceHostVoltage(summed, voltage, &context->serial);
+  free(summed);
+  free(buffer);
+}
+
+/* gpu-Pelegant's IMPEDANCE for a one-bunch beam, after set_up_impedance() and the bunch count:
+ * track_through_impedance()'s time range over the workers, computeAverage_p(), the histograms' sums (in
+ * the voltage callback) and its three MPI_Barrier calls over the workers */
+void gpu_track_through_impedance_mpi(long np, void *impedanceData0, double Po, void *run0, long adjustedPass,
+                                     void *charge0) {
+  IMPEDANCE *imp = (IMPEDANCE *)impedanceData0;
+  GPU_COMBINED_WAKE_DATA data;
+  GPU_IMPEDANCE_MPI_VOLTAGE context;
+  const double *tables[GPU_COMBINED_WAKE_CHANNELS] = {NULL};
+  const double *times = NULL;
+  double tmin, tmax, tsum = 0, tminPart, tmaxPart, dt, rampFactor;
+  long count = 0, binnedCount = 0, nb, offset, length;
+  float milliseconds = 0;
+  int status;
+
+  (void)run0;
+  (void)charge0;
+  startGpuTimer();
+  rampFactor = imp->rampPasses <= 1 || adjustedPass >= imp->rampPasses - 1 ? 1 : (adjustedPass + 1.0) / imp->rampPasses;
+  gpuCopyHostToDevice(np);
+  if (!(imp->bunchedBeamMode && imp->startBunch > 0)) {
+    tmin = DBL_MAX;
+    tmax = -DBL_MAX;
+    if (np > 0) {
+      status = gpuCudaTimeSpan(gpuBase.deviceCoord, np, (int)gpuBase.deviceStride, Po, c_mks, -1, 0,
+                               &count, &tmin, &tmax, &tsum, &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("IMPEDANCE time-span kernel", status);
+      gpuRecordReductionKernel(milliseconds);
+      times = gpu_rf_particle_times(np, Po);
+    }
+    find_global_min_max(&tmin, &tmax, np, workers);
+    tminPart = tmin;
+    tmaxPart = tmax;
+    /* used by REVERSE_TIME_ORDER, which stays on the CPU, but a collective call */
+    computeAverage_p((double *)times, np, workers);
+    nb = imp->n_bins;
+    dt = imp->bin_size;
+    tmin -= dt;
+    tmax += dt;
+    if ((tmax - tmin) * 2 > nb * dt && !imp->allowLongBeam) {
+      /* track_through_impedance() returns here */
+      mpiAbort = MPI_ABORT_BUNCH_TOO_LONG_ZLONGIT;
+      gpuRecordWallSeconds();
+      return;
+    }
+    offset = ((long)((tminPart - tmin) / dt) - 1 ? (long)((tminPart - tmin) / dt) - 1 : 0);
+    length = ((long)((tmaxPart - tminPart) / dt) + 2 < nb ? (long)((tmaxPart - tminPart) / dt) + 2 : nb);
+    if (offset < 0) {
+      length -= offset;
+      offset = 0;
+    }
+    if (offset >= nb) {
+      offset = 0;
+      length = nb;
+    }
+    if ((offset + length) > nb)
+      length = nb - offset;
+    memset(&data, 0, sizeof(data));
+    data.bins = nb;
+    data.tablePoints = nb;
+    data.mode = GPU_COMBINED_WAKE_MODE_IMPEDANCE;
+    data.interpolate = (int)imp->interpolate;
+    data.cpuOrder = 1;
+    data.bunchIndexColumn = bunchIndex;
+    data.tmin = tmin;
+    data.dt = dt;
+    data.pCentral = Po;
+    data.offset[0] = imp->dx;
+    data.offset[1] = imp->dy;
+    data.particleMassMV = particleMassMV;
+    data.particleRelSign = particleRelSign;
+    data.cMks = c_mks;
+    for (long channel = 0; channel < IMPEDANCE_N_WAKES; channel++) {
+      data.enabled[channel] = imp->enabled[channel] ? 1 : 0;
+      data.driver[channel] = gpuImpedanceDriver[channel];
+      data.kickPlane[channel] = gpuImpedanceKickPlane[channel];
+      data.probeExponent[channel] = gpuImpedanceProbeExponent[channel];
+      data.factor[channel] = imp->macroParticleCharge * particleRelSign / dt * imp->factor *
+                             gpuImpedanceChannelFactor(imp, channel) * rampFactor;
+      tables[channel] = imp->Z[channel];
+    }
+    context.serial.imp = imp;
+    context.serial.data = &data;
+    context.offset = offset;
+    context.length = length;
+    if (np > 0) {
+      milliseconds = 0;
+      status = gpuCudaCombinedWakeTrack(gpuBase.deviceCoord, np, (int)gpuBase.deviceStride, &data, tables,
+                                        &binnedCount, NULL, NULL, gpuImpedanceMpiHostVoltage, &context,
+                                        &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("IMPEDANCE combined CUDA kernel", status);
+      gpuRecordWakeKernel(milliseconds);
+      gpuMarkDeviceChanged(np);
+    }
+    MPI_Barrier(workers);
+  }
+  MPI_Barrier(workers);
+  MPI_Barrier(workers);
+  gpuRecordWallSeconds();
+}
+#endif
+
 void gpu_track_through_impedance(long np, void *impedanceData0, double Po,
                                  void *run0, long iPass, void *charge0) {
   IMPEDANCE *imp = (IMPEDANCE *)impedanceData0;
@@ -21156,6 +21970,154 @@ void gpu_track_through_impedance(long np, void *impedanceData0, double Po,
     gpuMarkDeviceChanged(np);
   gpuRecordWallSeconds();
 }
+
+#if USE_MPI
+/* gpu-Pelegant's CWAKE voltages: the histograms the CPU sums over the workers (the count when a channel is
+ * driven by it, the x and y sums when WX or WY is on), in its order, then each channel's convolution with
+ * the CPU's convolveArrays() and factor, as track_through_cwake() makes them */
+typedef struct {
+  CWAKE *wake;
+  long bins;
+  double rampFactor;
+} GPU_CWAKE_MPI_VOLTAGE;
+
+static void gpuCwakeMpiHostVoltage(const double *histogram, double *voltage, void *context) {
+  GPU_CWAKE_MPI_VOLTAGE *c = (GPU_CWAKE_MPI_VOLTAGE *)context;
+  CWAKE *cw = c->wake;
+  long nb = c->bins, iw, ib, needI, needXI, needYI, plane;
+  double *driver[3], *buffer, *Vtime, factor;
+
+  needI = cw->enabled[CWAKE_WZ] || cw->enabled[CWAKE_QX] || cw->enabled[CWAKE_QY] ||
+          cw->enabled[CWAKE_CX] || cw->enabled[CWAKE_CY];
+  needXI = cw->enabled[CWAKE_WX];
+  needYI = cw->enabled[CWAKE_WY];
+  if (!(buffer = (double *)malloc(sizeof(double) * nb * 4)) || !(Vtime = (double *)malloc(sizeof(double) * (nb + 1))))
+    gpuRequiredFailure("unable to allocate the CWAKE MPI voltage buffers");
+  for (plane = 0; plane < 3; plane++) {
+    driver[plane] = buffer + (plane + 1) * nb;
+    memcpy(driver[plane], histogram + plane * nb, sizeof(double) * nb);
+  }
+  if (needI)
+    MPI_Allreduce(MPI_IN_PLACE, driver[0], nb, MPI_DOUBLE, MPI_SUM, workers);
+  if (needXI)
+    MPI_Allreduce(MPI_IN_PLACE, driver[1], nb, MPI_DOUBLE, MPI_SUM, workers);
+  if (needYI)
+    MPI_Allreduce(MPI_IN_PLACE, driver[2], nb, MPI_DOUBLE, MPI_SUM, workers);
+  for (iw = 0; iw < CWAKE_N_WAKES; iw++) {
+    if (!cw->enabled[iw])
+      continue;
+    Vtime[nb] = 0;
+    convolveArrays(Vtime, nb, driver[gpuCwakeDriver[iw]], nb, cw->W[iw], cw->wakePoints, cw->i0);
+    factor = cw->macroParticleCharge * particleRelSign * cw->factor * gpuCwakeChannelFactor(cw, iw) * c->rampFactor;
+    for (ib = 0; ib < nb; ib++)
+      voltage[iw * nb + ib] = Vtime[ib] * factor;
+  }
+  free(buffer);
+  free(Vtime);
+}
+
+/* gpu-Pelegant's CWAKE for a one-bunch beam, after set_up_cwake() and the bunch count:
+ * track_through_cwake()'s computeBunchTimeMeans_p(), the time range over the workers, the histograms' sums
+ * (in the voltage callback), then its MPI_Barrier and momentum matching */
+void gpu_track_through_cwake_mpi(long np, void *wakeData0, double *PoInput, void *run0, long iPass, void *charge0) {
+  CWAKE *wake = (CWAKE *)wakeData0;
+  GPU_COMBINED_WAKE_DATA data;
+  GPU_CWAKE_MPI_VOLTAGE context;
+  const double *tables[GPU_COMBINED_WAKE_CHANNELS] = {NULL};
+  double sum[2] = {0, 0}, tmean, tmin, tmax, tsum = 0, Po, rampFactor;
+  long count = 0, nb, binnedCount = 0;
+  float milliseconds = 0;
+  int status;
+
+  (void)run0;
+  (void)charge0;
+  startGpuTimer();
+  rampFactor = wake->rampPasses <= 1 || iPass >= wake->rampPasses - 1 ? 1 : (iPass + 1.0) / wake->rampPasses;
+  Po = *PoInput;
+  gpuCopyHostToDevice(np);
+  if (np > 0) {
+    status = gpuCudaOrderedTimeSum(gpuBase.deviceCoord, np, (int)gpuBase.deviceStride, Po, c_mks, -1, 0,
+                                   &sum[0], &count, &milliseconds);
+    if (status != 0)
+      gpuFatalStatus("CWAKE ordered time-sum kernel", status);
+    gpuRecordReductionKernel(milliseconds);
+    sum[1] = np;
+  }
+  MPI_Allreduce(MPI_IN_PLACE, sum, 2, MPI_DOUBLE, MPI_SUM, workers);
+  tmean = sum[1] > 0 ? sum[0] / sum[1] : 0;
+  if (!(wake->bunchedBeamMode && wake->startBunch > 0)) {
+    tmin = DBL_MAX;
+    tmax = -DBL_MAX;
+    if (np > 0) {
+      milliseconds = 0;
+      status = gpuCudaTimeSpan(gpuBase.deviceCoord, np, (int)gpuBase.deviceStride, Po, c_mks, -1, 0,
+                               &count, &tmin, &tmax, &tsum, &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("CWAKE time-span kernel", status);
+      gpuRecordReductionKernel(milliseconds);
+    }
+    find_global_min_max(&tmin, &tmax, np, workers);
+    if ((tmax - tmin) > (wake->t[wake->wakePoints - 1] - wake->t[0])) {
+      if (!wake->allowLongBeam) {
+        fprintf(stderr, "Error: the beam is longer than the CWAKE wake function.\n");
+        fprintf(stderr, "Beam length %le s, wake length %le s\n",
+                tmax - tmin, wake->t[wake->wakePoints - 1] - wake->t[0]);
+        exitElegant(1);
+      }
+      gpuWakeTrackingWarning("CWAKE: beam longer than wake function.", NULL);
+    }
+    if (wake->n_bins) {
+      nb = wake->n_bins;
+      tmin = tmean - wake->dt * nb / 2.0;
+    } else {
+      nb = (tmax - tmin) / wake->dt + 3;
+      tmin -= wake->dt;
+    }
+    if (nb > 0) {
+      memset(&data, 0, sizeof(data));
+      data.bins = nb;
+      data.tablePoints = wake->wakePoints;
+      data.i0 = wake->i0;
+      data.mode = GPU_COMBINED_WAKE_MODE_TIME;
+      data.interpolate = (int)wake->interpolate;
+      data.cpuOrder = 1;
+      data.bunchIndexColumn = bunchIndex;
+      data.tmin = tmin;
+      data.dt = wake->dt;
+      data.pCentral = Po;
+      data.offset[0] = wake->dx;
+      data.offset[1] = wake->dy;
+      data.particleMassMV = particleMassMV;
+      data.particleRelSign = particleRelSign;
+      data.cMks = c_mks;
+      for (long channel = 0; channel < CWAKE_N_WAKES; channel++) {
+        data.enabled[channel] = wake->enabled[channel] ? 1 : 0;
+        data.driver[channel] = gpuCwakeDriver[channel];
+        data.kickPlane[channel] = gpuCwakeKickPlane[channel];
+        data.probeExponent[channel] = gpuCwakeProbeExponent[channel];
+        data.factor[channel] = wake->macroParticleCharge * particleRelSign * wake->factor *
+                               gpuCwakeChannelFactor(wake, channel) * rampFactor;
+        tables[channel] = wake->W[channel];
+      }
+      context.wake = wake;
+      context.bins = nb;
+      context.rampFactor = rampFactor;
+      milliseconds = 0;
+      status = gpuCudaCombinedWakeTrack(gpuBase.deviceCoord, np, (int)gpuBase.deviceStride, &data, tables,
+                                        &binnedCount, NULL, NULL, gpuCwakeMpiHostVoltage, &context,
+                                        &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("CWAKE combined CUDA kernel", status);
+      gpuRecordWakeKernel(milliseconds);
+      gpuMarkDeviceChanged(np);
+    }
+  }
+  MPI_Barrier(MPI_COMM_WORLD);
+  if (wake->change_p0 && wake->enabled[CWAKE_WZ])
+    gpu_do_match_energy(np, PoInput, 0);
+  gpuRecordWallSeconds();
+}
+#endif
 
 void gpu_track_through_cwake(long np, void *wakeData0, double *PoInput,
                              void *run0, long iPass, void *charge0) {
@@ -21295,8 +22257,7 @@ typedef struct {
   long pass, particles;
 } GPU_ZTRANSVERSE_HOST_VOLTAGE;
 
-#ifndef GPU_VERIFY
-/* track_through_zlongit()'s wake output, statement for statement */
+/* track_through_zlongit()'s wake output, statement for statement (in verify builds too, for MPI) */
 static void gpuZlongitWriteWakes(ZLONGIT *zlongit, long i_pass0, long iBucket, long np,
                                  const double *Itime, const double *Vtime, long nb, double dt) {
   double factor;
@@ -21392,7 +22353,6 @@ static void gpuZtransverseWriteWakes(ZTRANSVERSE *ztransverse, long i_pass0, lon
       SDDS_DoFSync(ztransverse->SDDS_wake);
   }
 }
-#endif
 
 static void gpuZimpedanceSmooth(double *data, long nb, long order, long halfWidth) {
   if (!SavitzkyGolaySmooth)
@@ -21400,6 +22360,12 @@ static void gpuZimpedanceSmooth(double *data, long nb, long order, long halfWidt
   /* the CPU ignores the result, as here */
   SavitzkyGolaySmooth(data, nb, order, halfWidth, halfWidth, 0);
 }
+
+/* A verify build writes ZLONGIT's and ZTRANSVERSE's WAKES from the CPU's re-run, except under MPI, where
+ * the re-run is skipped and the device path writes them (set by the MPI callbacks) */
+#if defined(GPU_VERIFY) || USE_MPI
+static long gpuZimpedanceMpiWakes = 0;
+#endif
 
 /* track_through_zlongit()'s voltage from the count histogram */
 static void gpuZlongitHostVoltage(const double *histogram, double *voltage, void *context0) {
@@ -21432,9 +22398,10 @@ static void gpuZlongitHostVoltage(const double *histogram, double *voltage, void
   gpuApplyImpedanceMultiplication(Ifreq, zlongit->Z, Vtime, nb, factor);
   realFFT(Vtime, nb, INVERSE_FFT);
   memcpy(voltage, Vtime, nb * sizeof(*voltage));
-#ifndef GPU_VERIFY
-  gpuZlongitWriteWakes(zlongit, context->pass, context->bunch, context->particles, Itime, Vtime, nb, dt);
+#ifdef GPU_VERIFY
+  if (gpuZimpedanceMpiWakes)
 #endif
+    gpuZlongitWriteWakes(zlongit, context->pass, context->bunch, context->particles, Itime, Vtime, nb, dt);
 }
 
 /* track_through_ztransverse()'s voltages, x into channel 1 and y into channel 2 */
@@ -21480,11 +22447,12 @@ static void gpuZtransverseHostVoltage(const double *histogram, double *voltage, 
       realFFT(Vtime, nb, INVERSE_FFT);
       memcpy(voltage + (1 + plane) * nb, Vtime, nb * sizeof(*voltage));
     }
-#ifndef GPU_VERIFY
-    gpuZtransverseWriteWakes(ztransverse, context->pass, context->particles, plane, first,
-                             Itime, Vtime, nb, dt);
+#ifdef GPU_VERIFY
+    if (gpuZimpedanceMpiWakes)
 #endif
-    first = 0; (void)first; /* a verify build writes no WAKES here */
+      gpuZtransverseWriteWakes(ztransverse, context->pass, context->particles, plane, first,
+                               Itime, Vtime, nb, dt);
+    first = 0;
   }
 }
 
@@ -21681,6 +22649,287 @@ static long gpuTrackZtransverseBucket(long np, ZTRANSVERSE *ztransverse, double 
   gpuRecordWakeKernel(milliseconds);
   return 1;
 }
+
+#if USE_MPI
+/* gpu-Pelegant's ZLONGIT and ZTRANSVERSE for a one-bunch beam, after the bunch count.  Their time ranges
+ * and ZLONGIT's mean time are the CPU's, from a read-only copy of this rank's particles and the CPU's own
+ * routines (computeTimeCoordinatesOnly(), find_global_min_max(), computeAverage_p()); set_up_*() gets the
+ * beam length over all ranks.  The voltage callbacks make track_through_zlongit()'s MPI_LAND of "all
+ * binned", its histogram sum over the bins between the bunch's ends and its particle total, or
+ * track_through_ztransverse()'s sum of each plane's histogram, then the serial callbacks' FFTs.  Then the
+ * CPU routines' MPI_Barrier calls over the workers. */
+typedef struct {
+  GPU_ZLONGIT_HOST_VOLTAGE serial;
+  long np, offset, length;
+} GPU_ZLONGIT_MPI_VOLTAGE;
+
+static void gpuZlongitMpiHostVoltage(const double *histogram, double *voltage, void *context0) {
+  GPU_ZLONGIT_MPI_VOLTAGE *context = (GPU_ZLONGIT_MPI_VOLTAGE *)context0;
+  long nb = context->serial.data->bins, ib;
+  double *summed, *buffer, binned = 0;
+  int result, allBinned;
+  int64_t npLocal = context->np, npTotal = 0;
+
+  if (!(summed = (double *)calloc(3 * nb, sizeof(double))) ||
+      !(buffer = (double *)malloc(sizeof(double) * (context->length > 0 ? context->length : 1))))
+    gpuRequiredFailure("unable to allocate the ZLONGIT MPI histogram");
+  memcpy(summed, histogram, sizeof(double) * nb);
+  for (ib = 0; ib < nb; ib++)
+    binned += summed[ib];
+  result = binned == context->np ? 1 : 0;
+  MPI_Allreduce(&result, &allBinned, 1, MPI_INT, MPI_LAND, workers);
+  MPI_Allreduce(summed + context->offset, buffer, context->length, MPI_DOUBLE, MPI_SUM, workers);
+  memcpy(summed + context->offset, buffer, sizeof(double) * context->length);
+  MPI_Allreduce(&npLocal, &npTotal, 1, MPI_INT64_T, MPI_SUM, workers);
+  context->serial.particles = npTotal;
+  /* set_up_zlongit() opens WAKES on rank 1 only, so only rank 1 writes it */
+  gpuZimpedanceMpiWakes = 1;
+  gpuZlongitHostVoltage(summed, voltage, &context->serial);
+  gpuZimpedanceMpiWakes = 0;
+  free(summed);
+  free(buffer);
+}
+
+typedef struct {
+  GPU_ZTRANSVERSE_HOST_VOLTAGE serial;
+  long offset, length;
+} GPU_ZTRANSVERSE_MPI_VOLTAGE;
+
+static void gpuZtransverseMpiHostVoltage(const double *histogram, double *voltage, void *context0) {
+  GPU_ZTRANSVERSE_MPI_VOLTAGE *context = (GPU_ZTRANSVERSE_MPI_VOLTAGE *)context0;
+  ZTRANSVERSE *zt = context->serial.ztransverse;
+  long nb = context->serial.data->bins, plane, driver;
+  double *summed, *planeSum[2], *buffer;
+
+  if (!(summed = (double *)calloc(3 * nb, sizeof(double))) || !(planeSum[0] = (double *)malloc(sizeof(double) * nb)) ||
+      !(planeSum[1] = (double *)malloc(sizeof(double) * nb)) ||
+      !(buffer = (double *)malloc(sizeof(double) * (context->length > 0 ? context->length : 1))))
+    gpuRequiredFailure("unable to allocate the ZTRANSVERSE MPI histograms");
+  memcpy(summed, histogram, sizeof(double) * 3 * nb);
+  for (plane = 0; plane < 2; plane++) {
+    driver = (plane ? zt->yDriveExponent : zt->xDriveExponent) == 1 ? 1 + plane : 0;
+    memcpy(planeSum[plane], histogram + driver * nb, sizeof(double) * nb);
+    MPI_Allreduce(planeSum[plane] + context->offset, buffer, context->length, MPI_DOUBLE, MPI_SUM, workers);
+    memcpy(planeSum[plane] + context->offset, buffer, sizeof(double) * context->length);
+  }
+  for (plane = 0; plane < 2; plane++) {
+    driver = (plane ? zt->yDriveExponent : zt->xDriveExponent) == 1 ? 1 + plane : 0;
+    memcpy(summed + driver * nb, planeSum[plane], sizeof(double) * nb);
+  }
+  gpuZimpedanceMpiWakes = 1;
+  gpuZtransverseHostVoltage(summed, voltage, &context->serial);
+  gpuZimpedanceMpiWakes = 0;
+  free(summed);
+  free(planeSum[0]);
+  free(planeSum[1]);
+  free(buffer);
+}
+
+static void gpuZimpedanceMpiRange(double tminPart, double tmaxPart, double tmin, double dt, long nb, long *offset,
+                                  long *length) {
+  *offset = ((long)((tminPart - tmin) / dt) - 1 ? (long)((tminPart - tmin) / dt) - 1 : 0);
+  *length = ((long)((tmaxPart - tminPart) / dt) + 2 < nb ? (long)((tmaxPart - tminPart) / dt) + 2 : nb);
+  if (*offset < 0) {
+    *length -= *offset;
+    *offset = 0;
+  }
+  if (*offset >= nb) {
+    *offset = 0;
+    *length = nb;
+  }
+  if ((*offset + *length) > nb)
+    *length = nb - *offset;
+}
+
+/* This rank's times as computeTimeCoordinatesOnly() makes them, and its least and greatest */
+static double *gpuZimpedanceMpiTimes(long np, double Po, double *tmin, double *tmax) {
+  static double *times = NULL;
+  static long capacity = 0;
+  double **coord;
+
+  *tmin = DBL_MAX;
+  *tmax = -DBL_MAX;
+  if (np <= 0)
+    return times;
+  if (capacity < np) {
+    free(times);
+    if (!(times = (double *)malloc(sizeof(double) * np)))
+      gpuRequiredFailure("unable to allocate the ZLONGIT/ZTRANSVERSE times");
+    capacity = np;
+  }
+  coord = copyParticlesToCpuReadOnly("ZLONGIT/ZTRANSVERSE times over MPI ranks");
+  computeTimeCoordinatesOnly(times, Po, coord, np);
+  find_min_max(tmin, tmax, times, np);
+  return times;
+}
+
+void gpu_track_through_zlongit_mpi(long np, void *zlongit0, double Po, void *run0, long pass, long pass0,
+                                   void *charge0) {
+  ZLONGIT *zlongit = (ZLONGIT *)zlongit0;
+  RUN *run = (RUN *)run0;
+  CHARGE *charge = (CHARGE *)charge0;
+  GPU_COMBINED_WAKE_DATA data;
+  GPU_ZLONGIT_MPI_VOLTAGE context;
+  const double *tables[GPU_COMBINED_WAKE_CHANNELS] = {NULL};
+  double *times, tmin, tmax, tminPart, tmaxPart, tmean, dt, rampFactor;
+  long nb, binnedCount = 0;
+  float milliseconds = 0;
+  int status;
+
+  startGpuTimer();
+  rampFactor = pass >= (zlongit->rampPasses - 1) ? 1 : (pass + 1.0) / zlongit->rampPasses;
+  if (!(zlongit->bunchedBeamMode && zlongit->startBunch > 0)) {
+    times = gpuZimpedanceMpiTimes(np, Po, &tmin, &tmax);
+    find_global_min_max(&tmin, &tmax, np, workers);
+    tminPart = tmin;
+    tmaxPart = tmax;
+    tmean = computeAverage_p(times, np, workers);
+    set_up_zlongit(zlongit, run, pass, np, charge, tmax - tmin);
+    nb = zlongit->n_bins;
+    dt = zlongit->bin_size;
+    if (nb < 2 || !(dt > 0) || !zlongit->Z)
+      gpuRequiredFailure("ZLONGIT data was not initialized for CUDA tracking");
+    if ((tmax - tmin) * 2 > nb * dt) {
+      printf("%s %s: Time span of bunch 0 (%21.15le->%21.15le, span %21.15le s) is more than half the total time span (%21.15le s).\n",
+             entity_name[T_ZLONGIT], gpuCurrentElementName(), tmin, tmax, tmax - tmin, nb * dt);
+      if (!zlongit->allowLongBeam) {
+        /* track_through_zlongit() returns here */
+        mpiAbort = MPI_ABORT_BUNCH_TOO_LONG_ZLONGIT;
+        gpuRecordWallSeconds();
+        return;
+      }
+    }
+    memset(&data, 0, sizeof(data));
+    data.bins = nb;
+    data.tablePoints = nb;
+    data.mode = GPU_COMBINED_WAKE_MODE_IMPEDANCE;
+    data.interpolate = (int)zlongit->interpolate;
+    data.cpuOrder = 1;
+    data.bunchIndexColumn = bunchIndex;
+    if (zlongit->bin_centered)
+      data.tmin = tmin - dt;
+    else {
+      data.tmin = tmean - dt * nb / 2.0;
+      data.legacyGrid = 1;
+      data.tminCenter = data.tmin + dt / 2.0;
+    }
+    data.dt = dt;
+    data.pCentral = Po;
+    data.particleMassMV = particleMassMV;
+    data.particleRelSign = particleRelSign;
+    data.cMks = c_mks;
+    data.enabled[0] = 1;
+    data.driver[0] = 0;
+    data.kickPlane[0] = 0;
+    data.factor[0] = zlongit->macroParticleCharge * particleRelSign / dt * zlongit->factor * rampFactor;
+    tables[0] = zlongit->Z;
+    memset(&context, 0, sizeof(context));
+    context.serial.zlongit = zlongit;
+    context.serial.data = &data;
+    context.serial.rampFactor = rampFactor;
+    context.serial.pass = pass0;
+    context.serial.bunch = 0;
+    context.np = np;
+    gpuZimpedanceMpiRange(tminPart, tmaxPart, data.tmin, dt, nb, &context.offset, &context.length);
+    if (np > 0) {
+      gpuCopyHostToDevice(np);
+      status = gpuCudaCombinedWakeTrack(gpuBase.deviceCoord, np, (int)gpuBase.deviceStride, &data, tables,
+                                        &binnedCount, NULL, NULL, gpuZlongitMpiHostVoltage, &context,
+                                        &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("ZLONGIT combined CUDA kernel", status);
+      gpuRecordWakeKernel(milliseconds);
+      gpuMarkDeviceChanged(np);
+    }
+    MPI_Barrier(workers);
+  }
+  MPI_Barrier(workers);
+  MPI_Barrier(workers);
+  gpuRecordWallSeconds();
+}
+
+void gpu_track_through_ztransverse_mpi(long np, void *ztransverse0, double Po, void *run0, long pass, long pass0,
+                                       void *charge0) {
+  ZTRANSVERSE *ztransverse = (ZTRANSVERSE *)ztransverse0;
+  RUN *run = (RUN *)run0;
+  CHARGE *charge = (CHARGE *)charge0;
+  GPU_COMBINED_WAKE_DATA data;
+  GPU_ZTRANSVERSE_MPI_VOLTAGE context;
+  const double *tables[GPU_COMBINED_WAKE_CHANNELS] = {NULL};
+  double tmin, tmax, tminPart, tmaxPart, dt, rampFactor;
+  long nb, binnedCount = 0, plane;
+  float milliseconds = 0;
+  int status;
+
+  startGpuTimer();
+  rampFactor = pass >= (ztransverse->rampPasses - 1) ? 1 : (pass + 1.0) / ztransverse->rampPasses;
+  if (!(ztransverse->bunchedBeamMode && ztransverse->startBunch > 0)) {
+    gpuZimpedanceMpiTimes(np, Po, &tmin, &tmax);
+    find_global_min_max(&tmin, &tmax, np, workers);
+    tminPart = tmin;
+    tmaxPart = tmax;
+    set_up_ztransverse(ztransverse, run, pass, np, charge, tmax - tmin);
+    nb = ztransverse->n_bins;
+    dt = ztransverse->bin_size;
+    if (nb < 2 || !(dt > 0) || !ztransverse->Z[0] || !ztransverse->Z[1])
+      gpuRequiredFailure("ZTRANSVERSE data was not initialized for CUDA tracking");
+    tmin -= dt;
+    tmax += dt;
+    if ((tmax - tmin) * 2 > nb * dt && !ztransverse->allowLongBeam) {
+      /* track_through_ztransverse() returns here */
+      mpiAbort = MPI_ABORT_BUNCH_TOO_LONG_ZTRANSVERSE;
+      gpuRecordWallSeconds();
+      return;
+    }
+    memset(&data, 0, sizeof(data));
+    data.bins = nb;
+    data.tablePoints = nb;
+    data.mode = GPU_COMBINED_WAKE_MODE_IMPEDANCE;
+    data.interpolate = (int)ztransverse->interpolate;
+    data.cpuOrder = 1;
+    data.bunchIndexColumn = bunchIndex;
+    data.tmin = tmin;
+    data.dt = dt;
+    data.pCentral = Po;
+    data.offset[0] = ztransverse->dx;
+    data.offset[1] = ztransverse->dy;
+    data.particleMassMV = particleMassMV;
+    data.particleRelSign = particleRelSign;
+    data.cMks = c_mks;
+    memset(&context, 0, sizeof(context));
+    context.serial.ztransverse = ztransverse;
+    context.serial.data = &data;
+    context.serial.userFactor[0] = ztransverse->factor * ztransverse->xfactor * rampFactor;
+    context.serial.userFactor[1] = ztransverse->factor * ztransverse->yfactor * rampFactor;
+    context.serial.pass = pass0;
+    context.serial.particles = np;
+    for (plane = 0; plane < 2; plane++) {
+      long channel = 1 + plane;
+      long driveExponent = plane ? ztransverse->yDriveExponent : ztransverse->xDriveExponent;
+      data.enabled[channel] = context.serial.userFactor[plane] != 0;
+      data.driver[channel] = driveExponent == 1 ? 1 + plane : 0;
+      data.kickPlane[channel] = 1 + plane;
+      data.probeExponent[channel] = plane ? ztransverse->yProbeExponent : ztransverse->xProbeExponent;
+      data.factor[channel] = ztransverse->macroParticleCharge * particleRelSign / dt * context.serial.userFactor[plane];
+      tables[channel] = ztransverse->Z[plane];
+    }
+    gpuZimpedanceMpiRange(tminPart, tmaxPart, tmin, dt, nb, &context.offset, &context.length);
+    if (np > 0) {
+      gpuCopyHostToDevice(np);
+      status = gpuCudaCombinedWakeTrack(gpuBase.deviceCoord, np, (int)gpuBase.deviceStride, &data, tables,
+                                        &binnedCount, NULL, NULL, gpuZtransverseMpiHostVoltage, &context,
+                                        &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("ZTRANSVERSE combined CUDA kernel", status);
+      gpuRecordWakeKernel(milliseconds);
+      gpuMarkDeviceChanged(np);
+    }
+    MPI_Barrier(workers);
+  }
+  MPI_Barrier(workers);
+  gpuRecordWallSeconds();
+}
+#endif
 
 void gpu_track_through_zlongit(long np, void *zlongit0, double Po, void *run0, long iPass,
                                void *charge0) {
@@ -22174,6 +23423,12 @@ static long gpuTrackWakeBucket(long np0, WAKE *wakeData, double Po,
   return 1;
 }
 
+#if USE_MPI
+void gpu_track_through_wake_mpi(long np0, void *wakeData0, double *PoInput,
+                                void *run0, long i_pass, void *charge0);
+void gpu_track_through_trwake_mpi(long np0, void *wakeData0, double Po, void *run0, long i_pass,
+                                  void *charge0);
+#endif
 void gpu_track_through_wake(long np0, void *wakeData0, double *PoInput,
                             void *run0, long i_pass, void *charge0) {
   WAKE *wakeData = (WAKE *)wakeData0;
@@ -22184,6 +23439,24 @@ void gpu_track_through_wake(long np0, void *wakeData0, double *PoInput,
   long relativeBunch, firstRelativeBunch, lastRelativeBunch;
   long trackedBuckets = 0, bucketStatus;
 
+#if USE_MPI
+  /* With a distributed beam only the device RFCW calls this, where trackRfCavityWithWakes() calls
+   * track_through_wake(): make that routine's calls (set_up_wake(), the bunch count, the rest in
+   * gpu_track_through_wake_mpi()).  gpuRfcwMpiUnsupported() has made sure the beam is one bunch. */
+  if (distributedBeam) {
+    long idSlots = (charge && wakeData->bunchedBeamMode) ? charge->idSlotsPerBunch : 0;
+
+    if (!set_up_wake)
+      gpuRequiredFailure("WAKE setup routine is unavailable");
+    set_up_wake(wakeData, run, i_pass, np0, charge);
+    /* the RFCW is on the device; the verify build's momentum matching clears this after each wake */
+    gpuBase.elementOnGpu = 1;
+    if (!gpu_mpi_one_bunch_on_device(T_WAKE, wakeData->bunchedBeamMode, np0, gpuBase.coord, &idSlots))
+      gpuRequiredFailure("RFCW wake under MPI found more than one bunch, or none on the device");
+    gpu_track_through_wake_mpi(np0, wakeData, PoInput, run, i_pass, charge);
+    return;
+  }
+#endif
   if (np0 <= 0)
     return;
   if (!wakeData || !PoInput)
@@ -22244,6 +23517,140 @@ void gpu_track_through_wake(long np0, void *wakeData0, double *PoInput,
     gpu_do_match_energy(np0, PoInput, 0);
   gpuRecordWallSeconds();
 }
+
+#if USE_MPI
+/* gpu-Pelegant's WAKE when the whole beam is one bunch (gpu_mpi_one_bunch_on_device(), called by every worker
+ * after set_up_wake(), has made index_bunch_assignments()'s calls).  track_through_wake() follows with
+ * computeBunchTimeMeans_p()'s Allreduce, the time range over the workers (find_global_min_max()), an
+ * MPI_LAND of "all binned", the histogram's Allreduce, and after the kicks an MPI_Barrier over all ranks
+ * and the momentum matching.  This rank makes the same calls with its own sums, made as the CPU makes
+ * them: the times in particle order, the counts in the bins.  The histogram of all the workers then
+ * drives the device's kicks. */
+void gpu_track_through_wake_mpi(long np0, void *wakeData0, double *PoInput,
+                                void *run0, long i_pass, void *charge0) {
+  WAKE *wakeData = (WAKE *)wakeData0;
+  GPU_WAKE_LONGITUDINAL_DATA data;
+  double sum[2] = {0, 0}, tmean, tmin, tmax, tsum = 0, Po, rampFactor, factor, *Itime = NULL, *buffer;
+  long nb, count = 0, binnedCount = 0, trackBinnedCount = 0;
+  int result, allBinned;
+  float milliseconds = 0;
+  int status;
+  char warningBuffer[1024];
+
+  (void)run0;
+  (void)charge0;
+  if (!wakeData || !PoInput)
+    gpuRequiredFailure("NULL pointer in gpu_track_through_wake_mpi");
+  if (!wakeData->W || !wakeData->t || wakeData->wakePoints < 2 || wakeData->dt <= 0)
+    gpuRequiredFailure("WAKE data was not initialized for CUDA tracking");
+  startGpuTimer();
+  Po = *PoInput;
+  if (i_pass >= (wakeData->rampPasses - 1))
+    rampFactor = 1;
+  else
+    rampFactor = (i_pass + 1.0) / wakeData->rampPasses;
+  gpuCopyHostToDevice(np0);
+
+  /* computeBunchTimeMeans_p(): the times in particle order, and the count */
+  if (np0 > 0) {
+    status = gpuCudaOrderedTimeSum(gpuBase.deviceCoord, np0, (int)gpuBase.deviceStride, Po, c_mks, -1, 0,
+                                   &sum[0], &count, &milliseconds);
+    if (status != 0)
+      gpuFatalStatus("WAKE ordered time-sum kernel", status);
+    gpuRecordReductionKernel(milliseconds);
+    sum[1] = np0;
+  }
+  MPI_Allreduce(MPI_IN_PLACE, sum, 2, MPI_DOUBLE, MPI_SUM, workers);
+  tmean = sum[1] > 0 ? sum[0] / sum[1] : 0;
+
+  /* the one bucket is skipped when bunched mode starts after it */
+  if (!(wakeData->bunchedBeamMode && wakeData->startBunch > 0)) {
+    tmin = DBL_MAX;
+    tmax = -DBL_MAX;
+    if (np0 > 0) {
+      milliseconds = 0;
+      status = gpuCudaTimeSpan(gpuBase.deviceCoord, np0, (int)gpuBase.deviceStride, Po, c_mks, -1, 0,
+                               &count, &tmin, &tmax, &tsum, &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("WAKE time-span kernel", status);
+      gpuRecordReductionKernel(milliseconds);
+    }
+    find_global_min_max(&tmin, &tmax, np0, workers);
+    if ((tmax - tmin) > (wakeData->t[wakeData->wakePoints - 1] - wakeData->t[0])) {
+      if (!wakeData->allowLongBeam) {
+        fprintf(stderr, "Error: The beam is longer than the longitudinal wake function.\nThis may produce unphysical results.\n");
+        fprintf(stderr, "The beam length is %le s, while the wake length is %le s\n",
+                tmax - tmin, wakeData->t[wakeData->wakePoints - 1] - wakeData->t[0]);
+        exit(1);
+      }
+      snprintf(warningBuffer, sizeof(warningBuffer),
+               "This may produce unphysical results. The beam length is %le s, while the wake length is %le s\n",
+               tmax - tmin, wakeData->t[wakeData->wakePoints - 1] - wakeData->t[0]);
+      gpuWakeTrackingWarning("The beam is longer than the longitudinal wake function.", warningBuffer);
+    }
+    if (wakeData->n_bins) {
+      nb = wakeData->n_bins;
+      tmin = tmean - wakeData->dt * nb / 2.0;
+    } else {
+      nb = (tmax - tmin) / wakeData->dt + 3;
+      tmin -= wakeData->dt;
+    }
+    if (nb <= 0) {
+      /* track_through_wake() returns here, before its barrier */
+      gpuWakeTrackingWarning("Number of wake bins is 0 or negative.",
+                             "Probably indicates an extremely long bunch. Wake ignored!");
+      gpuRecordWallSeconds();
+      return;
+    }
+    memset(&data, 0, sizeof(data));
+    data.bins = nb;
+    data.wakePoints = wakeData->wakePoints;
+    data.i0 = wakeData->i0;
+    data.interpolate = (int)wakeData->interpolate;
+    data.bunchIndexColumn = bunchIndex;
+    data.tmin = tmin;
+    data.dt = wakeData->dt;
+    data.pCentral = Po;
+    factor = wakeData->macroParticleCharge * particleRelSign * wakeData->factor * rampFactor;
+    data.factor = factor;
+    data.particleMassMV = particleMassMV;
+    data.particleRelSign = particleRelSign;
+    data.cMks = c_mks;
+    if (!(Itime = (double *)calloc(nb, sizeof(*Itime))) || !(buffer = (double *)malloc(nb * sizeof(*buffer))))
+      gpuRequiredFailure("unable to allocate the WAKE histogram");
+    if (np0 > 0) {
+      milliseconds = 0;
+      status = gpuCudaWakeLongitudinalHistogram(gpuBase.deviceCoord, np0, (int)gpuBase.deviceStride, &data,
+                                                &binnedCount, Itime, &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("WAKE longitudinal CUDA histogram kernel", status);
+      gpuRecordWakeKernel(milliseconds);
+    }
+    result = binnedCount == np0 ? 1 : 0;
+    MPI_Allreduce(&result, &allBinned, 1, MPI_INT, MPI_LAND, workers);
+    MPI_Allreduce(Itime, buffer, nb, MPI_DOUBLE, MPI_SUM, workers);
+    memcpy(Itime, buffer, sizeof(*Itime) * nb);
+    free(buffer);
+    if (gpuWakeSmoothingActive(wakeData->smoothing, nb, wakeData->SGHalfWidth))
+      gpuSmoothWakeHistogram(Itime, nb, wakeData->SGOrder, wakeData->SGHalfWidth, "WAKE", wakeData->inputFile);
+    if (np0 > 0) {
+      milliseconds = 0;
+      status = gpuCudaWakeLongitudinalTrackFromHistogram(gpuBase.deviceCoord, np0, (int)gpuBase.deviceStride,
+                                                         &data, wakeData->W, Itime, &trackBinnedCount, NULL,
+                                                         &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("WAKE longitudinal CUDA track kernel", status);
+      gpuRecordWakeKernel(milliseconds);
+      gpuMarkDeviceChanged(np0);
+    }
+    free(Itime);
+  }
+  MPI_Barrier(MPI_COMM_WORLD);
+  if (wakeData->change_p0)
+    gpu_do_match_energy(np0, PoInput, 0);
+  gpuRecordWallSeconds();
+}
+#endif
 
 #ifdef GPU_VERIFY
 static void gpuVerifyTrwake(TRWAKE *wakeData, long np, double Po,
@@ -22526,6 +23933,21 @@ void gpu_track_through_trwake(long np0, void *wakeData0, double Po,
   long relativeBunch, firstRelativeBunch, lastRelativeBunch;
   long trackedBuckets = 0, bucketStatus;
 
+#if USE_MPI
+  /* As gpu_track_through_wake(): under MPI only the device RFCW calls this */
+  if (distributedBeam) {
+    long idSlots = (charge && wakeData->bunchedBeamMode) ? charge->idSlotsPerBunch : 0;
+
+    if (!set_up_trwake)
+      gpuRequiredFailure("TRWAKE setup routine is unavailable");
+    set_up_trwake(wakeData, run, i_pass, np0, charge);
+    gpuBase.elementOnGpu = 1;
+    if (!gpu_mpi_one_bunch_on_device(T_TRWAKE, wakeData->bunchedBeamMode, np0, gpuBase.coord, &idSlots))
+      gpuRequiredFailure("RFCW transverse wake under MPI found more than one bunch, or none on the device");
+    gpu_track_through_trwake_mpi(np0, wakeData, Po, run, i_pass, charge);
+    return;
+  }
+#endif
   if (np0 <= 0)
     return;
   if (!wakeData)
@@ -22574,6 +23996,146 @@ void gpu_track_through_trwake(long np0, void *wakeData0, double Po,
     gpuMarkDeviceChanged(np0);
   gpuRecordWallSeconds();
 }
+
+#if USE_MPI
+/* gpu-Pelegant's TRWAKE for a one-bunch beam, after set_up_trwake() and the bunch count, making
+ * track_through_trwake()'s collective calls: computeBunchTimeMeans_p(), find_global_min_max(), the
+ * MPI_LAND of "all binned", an Allreduce of each plane's histogram that has a wake, and the final
+ * MPI_Barrier.  The histograms are this rank's sums in particle order (cpuOrderSums), so the totals are
+ * the CPU's. */
+void gpu_track_through_trwake_mpi(long np0, void *wakeData0, double Po, void *run0, long i_pass,
+                                  void *charge0) {
+  TRWAKE *wakeData = (TRWAKE *)wakeData0;
+  GPU_TRWAKE_DATA data;
+  double sum[2] = {0, 0}, tmean, tmin, tmax, tsum = 0, rampFactor, factor[2], *posItime[2] = {NULL, NULL};
+  double *buffer;
+  long nb, count = 0, binnedCount = 0, trackBinnedCount = 0, plane;
+  int result, allBinned;
+  float milliseconds = 0;
+  int status;
+
+  (void)run0;
+  (void)charge0;
+  if (!wakeData)
+    gpuRequiredFailure("NULL pointer in gpu_track_through_trwake_mpi");
+  if ((!wakeData->W[0] && !wakeData->W[1]) || !wakeData->t || wakeData->wakePoints < 2 || wakeData->dt <= 0)
+    gpuRequiredFailure("TRWAKE data was not initialized for CUDA tracking");
+  startGpuTimer();
+  if (i_pass >= (wakeData->rampPasses - 1))
+    rampFactor = 1;
+  else
+    rampFactor = (i_pass + 1.0) / wakeData->rampPasses;
+  gpuCopyHostToDevice(np0);
+
+  if (np0 > 0) {
+    status = gpuCudaOrderedTimeSum(gpuBase.deviceCoord, np0, (int)gpuBase.deviceStride, Po, c_mks, -1, 0,
+                                   &sum[0], &count, &milliseconds);
+    if (status != 0)
+      gpuFatalStatus("TRWAKE ordered time-sum kernel", status);
+    gpuRecordReductionKernel(milliseconds);
+    sum[1] = np0;
+  }
+  MPI_Allreduce(MPI_IN_PLACE, sum, 2, MPI_DOUBLE, MPI_SUM, workers);
+  tmean = sum[1] > 0 ? sum[0] / sum[1] : 0;
+
+  if (!(wakeData->bunchedBeamMode && wakeData->startBunch > 0)) {
+    tmin = DBL_MAX;
+    tmax = -DBL_MAX;
+    if (np0 > 0) {
+      milliseconds = 0;
+      status = gpuCudaTimeSpan(gpuBase.deviceCoord, np0, (int)gpuBase.deviceStride, Po, c_mks, -1, 0,
+                               &count, &tmin, &tmax, &tsum, &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("TRWAKE time-span kernel", status);
+      gpuRecordReductionKernel(milliseconds);
+    }
+    find_global_min_max(&tmin, &tmax, np0, workers);
+    if ((tmax - tmin) > (wakeData->t[wakeData->wakePoints - 1] - wakeData->t[0])) {
+      fprintf(stderr, "The beam is longer than the transverse wake function.\nThis would produce unphysical results.\n");
+      fprintf(stderr, "The beam length is %le s, while the wake length is %le s\n",
+              tmax - tmin, wakeData->t[wakeData->wakePoints - 1] - wakeData->t[0]);
+      exit(1);
+    }
+    if (wakeData->n_bins) {
+      tmin = tmean - wakeData->dt * wakeData->n_bins / 2.0;
+      nb = wakeData->n_bins;
+      tmax = tmin + wakeData->dt * (nb - 1);
+    } else {
+      nb = (tmax - tmin) / wakeData->dt + 3;
+      tmin -= wakeData->dt;
+      tmax += wakeData->dt;
+    }
+    if (tmin > tmax || nb <= 0) {
+      printf("Problem with time coordinates in TRWAKE.  Po=%le\n", Po);
+      exitElegant(1);
+    }
+    factor[0] = wakeData->macroParticleCharge * particleRelSign * wakeData->factor * wakeData->xfactor * rampFactor;
+    factor[1] = wakeData->macroParticleCharge * particleRelSign * wakeData->factor * wakeData->yfactor * rampFactor;
+    memset(&data, 0, sizeof(data));
+    data.bins = nb;
+    data.wakePoints = wakeData->wakePoints;
+    data.i0 = wakeData->i0;
+    data.interpolate = (int)wakeData->interpolate;
+    data.bunchIndexColumn = bunchIndex;
+    data.hasWake[0] = wakeData->W[0] ? 1 : 0;
+    data.hasWake[1] = wakeData->W[1] ? 1 : 0;
+    data.driveExponent[0] = wakeData->xDriveExponent;
+    data.driveExponent[1] = wakeData->yDriveExponent;
+    data.probeExponent[0] = wakeData->xProbeExponent;
+    data.probeExponent[1] = wakeData->yProbeExponent;
+    data.tmin = tmin;
+    data.dt = wakeData->dt;
+    data.pCentral = Po;
+    data.factor[0] = factor[0];
+    data.factor[1] = factor[1];
+    data.offset[0] = wakeData->dx;
+    data.offset[1] = wakeData->dy;
+    data.hasTilt = wakeData->tilt && fabs(fabs(wakeData->tilt) - PIx2) >= 1e-12 ? 1 : 0;
+    gpuRotationTiltSinCos(wakeData->tilt, &data.cosTilt, &data.sinTilt);
+    data.cpuOrderSums = 1;
+    data.particleMassMV = particleMassMV;
+    data.particleRelSign = particleRelSign;
+    data.cMks = c_mks;
+    if (!(posItime[0] = (double *)calloc(nb, sizeof(double))) || !(posItime[1] = (double *)calloc(nb, sizeof(double))) ||
+        !(buffer = (double *)malloc(nb * sizeof(double))))
+      gpuRequiredFailure("unable to allocate the TRWAKE histograms");
+    if (np0 > 0) {
+      milliseconds = 0;
+      status = gpuCudaTrwakeHistogram(gpuBase.deviceCoord, np0, (int)gpuBase.deviceStride, &data, &binnedCount,
+                                      posItime[0], posItime[1], &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("TRWAKE CUDA histogram kernel", status);
+      gpuRecordWakeKernel(milliseconds);
+    }
+    result = binnedCount == np0 ? 1 : 0;
+    MPI_Allreduce(&result, &allBinned, 1, MPI_INT, MPI_LAND, workers);
+    for (plane = 0; plane < 2; plane++) {
+      if (!wakeData->W[plane])
+        continue;
+      MPI_Allreduce(posItime[plane], buffer, nb, MPI_DOUBLE, MPI_SUM, workers);
+      memcpy(posItime[plane], buffer, sizeof(double) * nb);
+      if (factor[plane] && gpuWakeSmoothingActive(wakeData->smoothing, nb, wakeData->SGHalfWidth))
+        gpuSmoothWakeHistogram(posItime[plane], nb, wakeData->SGOrder, wakeData->SGHalfWidth, "TRWAKE",
+                               wakeData->inputFile);
+    }
+    free(buffer);
+    if (np0 > 0) {
+      milliseconds = 0;
+      status = gpuCudaTrwakeTrackFromHistogram(gpuBase.deviceCoord, np0, (int)gpuBase.deviceStride, &data,
+                                               wakeData->W[0], wakeData->W[1], posItime[0], posItime[1],
+                                               &trackBinnedCount, NULL, NULL, &milliseconds);
+      if (status != 0)
+        gpuFatalStatus("TRWAKE CUDA track kernel", status);
+      gpuRecordWakeKernel(milliseconds);
+      gpuMarkDeviceChanged(np0);
+    }
+    free(posItime[0]);
+    free(posItime[1]);
+  }
+  MPI_Barrier(MPI_COMM_WORLD);
+  gpuRecordWallSeconds();
+}
+#endif
 
 static long gpuRfcaOnCpu(long np, RFCA *rfca, double **accepted,
                          double *P_central, double zEnd, long iPass,
@@ -23213,6 +24775,12 @@ static void gpuRfcwRfOnlyMatrixCoreOnDevice(long np, RFCW *rfcw,
   gpuRecordWallSeconds();
 }
 
+#if USE_MPI
+/* this rank's energy-change sum and count from the last gpuRfcwDgammaOverGammaAveOnDevice() */
+static double gpuRfcwDgammaSumLocal = 0;
+static long gpuRfcwDgammaCountLocal = 0;
+#endif
+
 static double gpuRfcwDgammaOverGammaAveOnDevice(long np, RFCW *rfcw,
                                                 double pCentral,
                                                 double length, double volt,
@@ -23238,8 +24806,146 @@ static double gpuRfcwDgammaOverGammaAveOnDevice(long np, RFCW *rfcw,
     gpuFatalStatus("RFCW CUDA LSC energy-change reduction", status);
   gpuRecordReductionKernel(milliseconds);
   gpuRecordWallSeconds();
+#if USE_MPI
+  gpuRfcwDgammaSumLocal = sums.centroidSum[6];
+  gpuRfcwDgammaCountLocal = (long)sums.count;
+#endif
   return sums.count > 0 ? sums.centroidSum[6] / sums.count : 0;
 }
+
+#if USE_MPI
+/* gpu-Pelegant's RFCW LSC kick (November 19, 2026): trackRfCavityWithWakes()'s reduction of the energy-change
+ * sum and count, then addLSCKick() with its collective calls.  The kick method without WAKES_AT_END reduces
+ * over all ranks; the other branches over the workers, and only on a rank whose count isn't zero, as the
+ * CPU does (a CPU Pelegant bug, logged: an emptied worker skips it).  The ratio only sets the check on the
+ * distance between kicks.  The beam statistics are the CPU's, from a read-only copy and the CPU's own code:
+ * the time range over the workers (made twice, as addLSCKick() makes it), the histogram summed over the
+ * workers after this rank's peak current, rms_emittance_p() and the beam momentum's two sums over all
+ * ranks.  The device kicks. */
+static void gpuRfcwLscKickMpi(long np, LSCKICK *lsc, double Po, CHARGE *charge, double lengthScale,
+                              MPI_Comm dgammaComm, long dgammaOnlyIfCounted) {
+  static double *Itime = NULL, *Ifreq = NULL, *Vtime = NULL, *time = NULL, *buffer = NULL;
+  static long *pbin = NULL, maxBins = 0, maxParticles = 0;
+  GPU_LSC_DATA data;
+  double **coord, dgammaOverGamma = 0, tmin, tmax, dt, Imin, Imax, S11, S33, beamRadius, pBeam, kSC, length;
+  double deltaSum, deltaSumLocal;
+  int64_t count, countLocal, ip;
+  long nb = lsc->bins;
+  float milliseconds = 0;
+  int status;
+
+  if (dgammaOnlyIfCounted) {
+    if (gpuRfcwDgammaCountLocal) {
+      double t1 = gpuRfcwDgammaSumLocal;
+      long t2 = gpuRfcwDgammaCountLocal, total;
+      MPI_Allreduce(&t1, &dgammaOverGamma, 1, MPI_DOUBLE, MPI_SUM, dgammaComm);
+      MPI_Allreduce(&t2, &total, 1, MPI_LONG, MPI_SUM, dgammaComm);
+      dgammaOverGamma /= total;
+    }
+  } else {
+    double t1 = gpuRfcwDgammaSumLocal;
+    long t2 = gpuRfcwDgammaCountLocal, total;
+    MPI_Allreduce(&t1, &dgammaOverGamma, 1, MPI_DOUBLE, MPI_SUM, dgammaComm);
+    MPI_Allreduce(&t2, &total, 1, MPI_LONG, MPI_SUM, dgammaComm);
+    if (total)
+      dgammaOverGamma /= total;
+  }
+
+  if (!charge)
+    bombElegant("No charge defined for LSC.  Insert a CHARGE element in the beamline.", NULL);
+  if (nb > maxBins) {
+    maxBins = nb;
+    Itime = trealloc(Itime, 2 * sizeof(*Itime) * (maxBins + 1));
+    Ifreq = trealloc(Ifreq, 2 * sizeof(*Ifreq) * (maxBins + 1));
+    Vtime = trealloc(Vtime, 2 * sizeof(*Vtime) * (maxBins + 1));
+    buffer = trealloc(buffer, sizeof(*buffer) * maxBins);
+  }
+  if (np > maxParticles) {
+    maxParticles = np;
+    time = trealloc(time, sizeof(*time) * maxParticles);
+    pbin = trealloc(pbin, sizeof(*pbin) * maxParticles);
+  }
+  gpuEnsureLscScratch(nb);
+  coord = copyParticlesToCpuReadOnly("RFCW LSC beam statistics over MPI ranks");
+  computeTimeCoordinatesOnly(time, Po, coord, np);
+  find_min_max(&tmin, &tmax, time, np);
+  find_global_min_max(&tmin, &tmax, nb, workers);
+  dt = (tmax - tmin) / (nb - 3);
+  binTimeDistribution(Itime, pbin, tmin, dt, nb, time, coord, Po, np);
+  find_min_max(&Imin, &Imax, Itime, nb);
+  find_global_min_max(&tmin, &tmax, np, workers);
+  MPI_Allreduce(Itime, buffer, nb, MPI_DOUBLE, MPI_SUM, workers);
+  memcpy(Itime, buffer, sizeof(double) * nb);
+  Imax *= charge->macroParticleCharge / dt;
+  rms_emittance_p(coord, 0, 2, np, &S11, NULL, &S33, NULL, NULL, NULL);
+  if ((beamRadius = (sqrt(S11) + sqrt(S33)) / 2 * lsc->radiusFactor) == 0) {
+    printf("Error: beam radius is zero in LSCKICK\n");
+    exitElegant(1);
+  }
+  /* lscBeamMomentum() */
+  deltaSumLocal = 0;
+  countLocal = 0;
+  for (ip = 0; ip < np; ip++) {
+    if (pbin[ip] < 0)
+      continue;
+    deltaSumLocal += coord[ip][5];
+    countLocal++;
+  }
+  MPI_Allreduce(&deltaSumLocal, &deltaSum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(&countLocal, &count, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+  pBeam = count ? Po * (1 + deltaSum / count) : Po;
+  kSC = 2 / beamRadius * sqrt(Imax / ipow3(pBeam) / 17045.0);
+  lengthScale = fabs(lengthScale);
+  length = 1 / kSC;
+  if (dgammaOverGamma) {
+    double length2 = fabs(lengthScale / dgammaOverGamma);
+    if (length2 < length)
+      length = length2;
+  }
+  length /= 10;
+  if (length < lengthScale) {
+    TRACKING_CONTEXT context;
+    getTrackingContext(&context);
+    if (myid == 1)
+      dup2(fdStdout, fileno(stdout));
+    printf("Error: distance between LSC kicks for %s at z=%e is too large.\n", context.elementName, context.zStart);
+    printf("Suggest reducing distance between kicks by factor %e\n", lengthScale / length);
+    MPI_Abort(workers, 1);
+  }
+  if (!(dt > 0)) {
+    /* the CPU's kick, on the host: nothing is binned, so the voltage isn't read */
+    memset(Vtime, 0, 2 * sizeof(*Vtime) * (nb + 1));
+    coord = forceParticlesToCpu("RFCW LSC with no time spread under MPI");
+    applyLongitudinalWakeKicks(coord, time, pbin, np, Po, Vtime, nb, tmin, dt, lsc->interpolate);
+    gpuMarkHostWillChange();
+    return;
+  }
+  gpuLscComputeVoltage(Vtime, Ifreq, Itime, nb, dt, lengthScale, beamRadius, charge->macroParticleCharge,
+                       lsc->backtrack, pBeam, lsc->lowFrequencyCutoff0, lsc->lowFrequencyCutoff1,
+                       lsc->highFrequencyCutoff0, lsc->highFrequencyCutoff1);
+  memset(&data, 0, sizeof(data));
+  data.bins = nb;
+  data.interpolate = lsc->interpolate ? 1 : 0;
+  data.doDrift = 0;
+  data.backtrack = lsc->backtrack ? 1 : 0;
+  data.tmin = tmin;
+  data.dt = dt;
+  data.pCentral = Po;
+  data.particleMassMV = particleMassMV;
+  data.particleRelSign = particleRelSign;
+  data.cMks = c_mks;
+  data.length = 0;
+  startGpuTimer();
+  gpuCopyHostToDevice(np);
+  status = gpuCudaLscApplyKickAndDrift(gpuBase.deviceCoord, np, (int)gpuBase.deviceStride, &data, Vtime,
+                                       gpuLscScratch.vtime, &milliseconds);
+  if (status != 0)
+    gpuFatalStatus("RFCW LSC CUDA kick kernel under MPI", status);
+  gpuRecordLscKernel(milliseconds);
+  gpuMarkDeviceChanged(np);
+  gpuRecordWallSeconds();
+}
+#endif
 
 static void gpuTrackRfcwLscKickOnDevice(long np, LSCKICK *lsc, double Po,
                                         CHARGE *charge, double lengthScale,
@@ -23597,8 +25303,14 @@ static long gpuRfcwMatrixWakeOnDevice(long np, RFCW *rfcw,
   }
   if (rfcw->doLSC) {
     gpuBase.gpuRfcwLscFullCount++;
-    gpuTrackRfcwLscKickOnDevice(np, &rfcw->LSCKick, *P_central, charge,
-                                rfcw->length, dgammaOverGammaAve);
+#if USE_MPI
+    /* the matrix method: over the workers, only on a rank with a count */
+    if (distributedBeam)
+      gpuRfcwLscKickMpi(np, &rfcw->LSCKick, *P_central, charge, rfcw->length, workers, 1);
+    else
+#endif
+      gpuTrackRfcwLscKickOnDevice(np, &rfcw->LSCKick, *P_central, charge,
+                                  rfcw->length, dgammaOverGammaAve);
   }
   gpuRfcwApplyCoordinateOffset(np, 0, -rfcw->dx,
                                "RFCW CUDA restore x-offset kernel");
@@ -23685,8 +25397,14 @@ static long gpuRfcwKickWakeOnDevice(long np, RFCW *rfcw,
 #endif
       if (rfcw->doLSC) {
         gpuBase.gpuRfcwLscFullCount++;
-        gpuTrackRfcwLscKickOnDevice(np, &rfcw->LSCKick, *P_central, charge,
-                                    sectionLength, dgammaOverGammaAve);
+#if USE_MPI
+        /* the kick method without WAKES_AT_END reduces over all ranks */
+        if (distributedBeam)
+          gpuRfcwLscKickMpi(np, &rfcw->LSCKick, *P_central, charge, sectionLength, MPI_COMM_WORLD, 0);
+        else
+#endif
+          gpuTrackRfcwLscKickOnDevice(np, &rfcw->LSCKick, *P_central, charge,
+                                      sectionLength, dgammaOverGammaAve);
       }
     }
 
@@ -23717,8 +25435,14 @@ static long gpuRfcwKickWakeOnDevice(long np, RFCW *rfcw,
 #endif
       if (rfcw->doLSC) {
         gpuBase.gpuRfcwLscFullCount++;
-        gpuTrackRfcwLscKickOnDevice(np, &rfcw->LSCKick, *P_central, charge,
-                                    sectionLength, dgammaOverGammaAve);
+#if USE_MPI
+        /* with WAKES_AT_END over the workers, only on a rank with a count */
+        if (distributedBeam)
+          gpuRfcwLscKickMpi(np, &rfcw->LSCKick, *P_central, charge, sectionLength, workers, 1);
+        else
+#endif
+          gpuTrackRfcwLscKickOnDevice(np, &rfcw->LSCKick, *P_central, charge,
+                                      sectionLength, dgammaOverGammaAve);
       }
     }
   }
@@ -23755,7 +25479,11 @@ static long gpuFiducialTimeFromDeviceValues(long np, double s0, double sOffset,
   verifying = gpuBase.verifyMode;
 #endif
 #if USE_MPI
-  if (distributedBeam)
+  /* A distributed beam takes the device's values with findFiducialTime()'s own collective calls (below) for
+   * the first-particle and mean modes; "light" mode reads no particle, and the momentum-maximum mode needs
+   * the best particle's s, so those two take the CPU routine */
+  if (distributedBeam &&
+      ((mode & FID_MODE_LIGHT) || (!(mode & FID_MODE_FIRST) && (mode & FID_MODE_PMAX))))
     return 0;
 #endif
   if (np <= 0 || !tFid || !gpuBase.initialized || gpuBase.activeDevice < 0 ||
@@ -23789,6 +25517,84 @@ static long gpuFiducialTimeFromDeviceValues(long np, double s0, double sOffset,
     gpuFatalStatus("RF fiducial value kernel", status);
   gpuRecordHelperKernel(milliseconds);
   gpuRecordWallSeconds();
+#if USE_MPI
+  if (distributedBeam) {
+    /* findFiducialTime()'s branches for a distributed beam, with the same collective calls in the same
+     * order as the master and any rank on the CPU make them: rank 1's first particle broadcast, or each
+     * rank's Kahan sum and count added over all ranks */
+    mpiAbort = 0;
+    if (mode & FID_MODE_FIRST) {
+      double t = 0.0;
+
+      if (myid == 1) {
+        for (ip = 0; ip < np; ip++)
+          if (selected[ip])
+            break;
+        if (ip < np)
+          t = value[ip];
+        else
+          mpiAbort = MPI_ABORT_RF_FIDUCIALIZATION_ERROR;
+      }
+      MPI_Bcast(&t, 1, MPI_DOUBLE, 1, MPI_COMM_WORLD);
+      *tFid = t;
+    } else {
+      double tsum = 0, tsumTotal;
+      int64_t nsum = 0, nsumTotal;
+#  ifdef USE_KAHAN
+      double error = 0.0;
+#  endif
+
+      for (ip = 0; ip < np; ip++)
+        if (selected[ip]) {
+#  ifndef USE_KAHAN
+          tsum += value[ip];
+#  else
+          tsum = KahanPlus(tsum, value[ip], &error);
+#  endif
+          nsum++;
+        }
+#  ifdef GPU_VERIFY
+      /* the CPU's sum of this rank's own particles, without findFiducialTime()'s collective calls */
+      if (verifying && beta_from_delta) {
+        double **coord = copyParticlesToCpuReadOnly("GPU_VERIFY fiducial time");
+        double cpuSum = 0;
+        int64_t cpuCount = 0;
+#    ifdef USE_KAHAN
+        double cpuError = 0.0;
+#    endif
+
+        for (ip = 0; ip < np; ip++)
+          if ((startPID < 0 && endPID < 0) ||
+              (coord[ip][particleIDIndex] >= startPID && coord[ip][particleIDIndex] <= endPID)) {
+#    ifndef USE_KAHAN
+            cpuSum += (coord[ip][4] + sOffset) / (c_mks * beta_from_delta(p0, coord[ip][5]));
+#    else
+            cpuSum = KahanPlus(cpuSum, (coord[ip][4] + sOffset) / (c_mks * beta_from_delta(p0, coord[ip][5])),
+                               &cpuError);
+#    endif
+            cpuCount++;
+          }
+        compareGpuCpuValue(tsum, cpuSum, 0.0, "findFiducialTime rank sum");
+        compareGpuCpuValue((double)nsum, (double)cpuCount, 0.0, "findFiducialTime rank count");
+      }
+#  endif
+      MPI_Allreduce(&nsum, &nsumTotal, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+#  ifndef USE_KAHAN
+      MPI_Allreduce(&tsum, &tsumTotal, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#  else
+      tsumTotal = KahanParallel(tsum, error, MPI_COMM_WORLD);
+#  endif
+      if (nsumTotal > 0)
+        *tFid = tsumTotal / nsumTotal;
+      else {
+        *tFid = -DBL_MAX;
+        mpiAbort = MPI_ABORT_RF_FIDUCIALIZATION_ERROR;
+      }
+    }
+    (void)s0;
+    return 1;
+  }
+#endif
   /* the same order of tests as findFiducialTime() */
   if (mode & FID_MODE_FIRST) {
     for (ip = 0; ip < np; ip++)
@@ -23834,14 +25640,32 @@ static long gpuFiducialTimeFromDeviceValues(long np, double s0, double sOffset,
   return 1;
 }
 
-double gpu_findFiducialTime(long np, double s0, double sOffset,
-                            double p0, unsigned long mode) {
+static double gpuFindFiducialTime(long np, double s0, double sOffset,
+                                  double p0, unsigned long mode) {
   double tFid;
   GPU_BEAM_SUM_DATA result;
   float milliseconds = 0;
   int status = 0;
   int64_t startPID = -1, endPID = -1;
 
+#if USE_MPI
+  /* With a distributed beam findFiducialTime() makes collective calls that depend on the mode (a
+   * broadcast from rank 1, a MAXLOC reduction, sums over all ranks), and the master and any rank on the
+   * CPU make them.  A device rank makes the same calls: with the device's per-particle times for the
+   * first-particle and mean modes (gpuFiducialTimeFromDeviceValues(), 9 bytes a particle to the host), or
+   * by calling it on a read-only copy of its particles.  It runs once a step for each cavity; the copy
+   * cost 12 s a run for 1M particles and 290 RFCWs (LCLS-II deck, 2026-12-02). */
+  if (distributedBeam) {
+    if (!findFiducialTime)
+      gpuRequiredFailure("CPU fiducialization routine is unavailable");
+    /* the device's values and the same calls, unless the mode or the beam's state needs the CPU routine
+     * (decided here, before any collective call) */
+    if (np > 0 && gpuFiducialTimeFromDeviceValues(np, s0, sOffset, p0, mode, &tFid))
+      return tFid;
+    return findFiducialTime(np > 0 ? copyParticlesToCpuReadOnly("RF fiducial time over MPI ranks") : gpuBase.coord,
+                            np, s0, sOffset, p0, mode);
+  }
+#endif
   if (gpuRfcaReferenceMathEnabled() && findFiducialTime) {
     double **coord;
 
@@ -23862,15 +25686,14 @@ double gpu_findFiducialTime(long np, double s0, double sOffset,
 
   /* The device's values with the host's sum, or the CPU routine when the host has the beam, give the
    * CPU's time exactly and sooner than the one-block sums below (2.8 ms a cavity for 200,000
-   * particles), which are left for a beam spread over MPI ranks */
+   * particles).  A beam spread over MPI ranks took the CPU routine above; gpu-Pelegant's replicated
+   * tracking (distributedBeam 0, e.g. trajectory correction) comes here as serial does. */
   if (findFiducialTime) {
     if (gpuFiducialTimeFromDeviceValues(np, s0, sOffset, p0, mode, &tFid))
       return tFid;
-#if !USE_MPI
     if (np > 0 && gpuBase.hostCurrent)
       return findFiducialTime(copyParticlesToCpuReadOnly("RF reference time"), np, s0, sOffset, p0,
                               mode);
-#endif
   }
 
   if (np <= 0)
@@ -23915,6 +25738,18 @@ double gpu_findFiducialTime(long np, double s0, double sOffset,
                        gpuEnvDouble("ELEGANT_GPU_FIDUCIAL_COMPARE_REL", 1e-12),
                        "findFiducialTime");
 #endif
+  return tFid;
+}
+
+double gpu_findFiducialTime(long np, double s0, double sOffset,
+                            double p0, unsigned long mode) {
+  double started = gpuEnvFlag("ELEGANT_GPU_PROFILE_TIMING") ? wallSeconds() : 0;
+  double tFid = gpuFindFiducialTime(np, s0, sOffset, p0, mode);
+
+  if (started > 0) {
+    gpuFiducialTimeSeconds += wallSeconds() - started;
+    gpuFiducialTimeTimedCalls++;
+  }
   return tFid;
 }
 
@@ -23998,6 +25833,27 @@ long gpu_trackRfCavityWithWakes(long np, RFCA *rfca, double **accepted,
 
   if (!rfca || !P_central)
     gpuRequiredFailure("NULL RFCA input in CUDA path");
+#if USE_MPI
+  /* trackRfCavityWithWakes() starts with an Allreduce of the particle count over all ranks, which the
+   * master and any rank on the CPU make; so this rank makes it too, once it is sure not to hand the
+   * cavity to that routine, and before the fiducial time (gpu_findFiducialTime()) as there.  The
+   * choice of path below depends only on the element's settings, the same on every rank. */
+  if (distributedBeam) {
+    long npLocal = np, npTotal = 0;
+
+    /* with no particles here the CPU routine makes every call, change-p0's momentum matching included */
+    if (np <= 0 || wake || trwake || LSCKick || run || charge || iPass || wakesAtEnd ||
+        !(gpuRfcaNoOpElementSupported(eptr) || gpuRfcaThinKickElementSupported(eptr) ||
+          gpuRfcaRfOnlyMatrixElementSupported(eptr) || gpuRfcaRfOnlyKickElementSupported(eptr) ||
+          gpuRfcaRemoveInvalidOnlyElementSupported(eptr)))
+      return gpuRfcaOnCpu(np, rfca, accepted, P_central, zEnd, iPass,
+                          run, charge, wake, trwake, LSCKick, wakesAtEnd,
+                          "RFCA unsupported CUDA option");
+    MPI_Allreduce(&npLocal, &npTotal, 1, MPI_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if (npTotal <= 0)
+      return npTotal;
+  }
+#endif
   if (gpuRfcaNoOpElementSupported(eptr))
     return np;
   if (wake || trwake || LSCKick || run || charge || iPass || wakesAtEnd) {
@@ -24048,6 +25904,17 @@ long gpu_trackRfCavityWithWakes(long np, RFCA *rfca, double **accepted,
 
   if (rfca->phase_reference == 0 && unused_phase_reference)
     rfca->phase_reference = unused_phase_reference();
+#if USE_MPI
+  /* With FREQ=0 the fiducial phase is 0 whatever the time, but trackRfCavityWithWakes() still finds
+   * the time, with collective calls under MPI, when the reference isn't set */
+  if (distributedBeam && !rfca->fiducial_seen && rfca->tReference == -1 && get_phase_reference) {
+    double unusedPhase;
+    long phaseStatus = get_phase_reference(&unusedPhase, rfca->phase_reference);
+
+    if (phaseStatus == REF_PHASE_NOT_SET || phaseStatus == REF_PHASE_NONEXISTENT)
+      gpu_findFiducialTime(np, zEnd - rfca->length, 0, *P_central, gpuRfcwFiducialMode(rfca->fiducial));
+  }
+#endif
   if (!rfca->fiducial_seen) {
     rfca->phase_fiducial = 0;
     rfca->fiducial_seen = 1;
@@ -24066,6 +25933,53 @@ long gpu_track_through_rfcw(long np, RFCW *rfcw, double **accepted,
   if (!rfcw || !P_central)
     gpuRequiredFailure("NULL RFCW input in CUDA path");
   gpuRefreshRfcwRfca(rfcw);
+#if USE_MPI
+  /* trackRfCavityWithWakes() starts with an Allreduce of the particle count over all ranks.  This rank
+   * chooses its path (and so whether the CPU routine tracks after all) before making it, and once it
+   * has, the device tracks: the fiducial time is findFiducialTime()'s (gpu_findFiducialTime()), and each
+   * wake makes track_through_wake()'s and track_through_trwake()'s calls. */
+  if (distributedBeam) {
+    long path = 0, npLocal = np, npTotal = 0;
+
+    if (np > 0) {
+      if (gpuRfcwRfOnlyElementSupported(eptr))
+        path = 1;
+      else if (gpuRfcwRfOnlyKickElementSupported(eptr))
+        path = 2;
+      else if (gpuRfcwMatrixWakeElementSupported(eptr))
+        path = 3;
+      else if (gpuRfcwKickWakeElementSupported(eptr))
+        path = 4;
+      if (path >= 3) {
+        gpuPrepareRfcwWakeData(rfcw);
+        if (!gpuWakeDataSupported(&rfcw->wake) || !gpuTrwakeDataSupported(&rfcw->trwake))
+          path = 0;
+      }
+    }
+    if (!path)
+      return gpuRfcwOnCpu(np, rfcw, accepted, P_central, zEnd, run, iPass, charge, "RFCW unsupported CUDA option");
+    MPI_Allreduce(&npLocal, &npTotal, 1, MPI_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if (npTotal <= 0)
+      return npTotal;
+    if (path == 1 || path == 3) {
+      if (!gpuRfcwSetupPhaseOnDevice(rfcw, np, P_central, zEnd, &phase))
+        gpuRequiredFailure("RFCW CUDA phase reference setup failed under MPI");
+    } else {
+      long nKicks = rfcw->nKicks > 0 ? rfcw->nKicks : 1;
+
+      if (!gpuRfcwSetupPhaseOnDeviceWithOffset(rfcw, np, P_central, zEnd, rfcw->length / nKicks / 2, &phase))
+        gpuRequiredFailure("RFCW CUDA phase reference setup failed under MPI");
+    }
+    switch (path) {
+    case 1:
+      return gpuRfcwRfOnlyMatrixOnDevice(np, rfcw, accepted, P_central, zEnd, phase);
+    case 3:
+      return gpuRfcwMatrixWakeOnDevice(np, rfcw, accepted, P_central, zEnd, phase, run, iPass, charge);
+    default:
+      return gpuRfcwKickWakeOnDevice(np, rfcw, accepted, P_central, zEnd, phase, run, iPass, charge);
+    }
+  }
+#endif
 
   if (gpuRfcwRfOnlyElementSupported(eptr)) {
     if (!gpuRfcwSetupPhaseOnDevice(rfcw, np, P_central, zEnd, &phase))

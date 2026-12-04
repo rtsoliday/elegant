@@ -410,9 +410,18 @@ long simple_rf_cavity(
                                        NULL, NULL, NULL, NULL, NULL, 0);
 #  ifdef GPU_VERIFY
     if (getElementOnGpu()) {
+#    if USE_MPI
+      /* the device path made trackRfCavityWithWakes()'s collective calls (gpu_trackRfCavityWithWakes());
+       * the reference run on this rank's particles makes none */
+      long distributedBeamSaved = distributedBeam;
+      distributedBeam = 0;
+#    endif
       startCpuTimer();
       trackRfCavityWithWakes(part, np, rfca, accepted, &P_central_input, zEnd, 0,
                              NULL, NULL, NULL, NULL, NULL, 0);
+#    if USE_MPI
+      distributedBeam = distributedBeamSaved;
+#    endif
       compareGpuCpu(np, "simple_rf_cavity");
       if (*P_central / P_central_input - 1 > 1e-12) {
         printf("simple_rf_cavity: Warning: GPU P_central=%le vs CPU=%le\n",
@@ -1208,6 +1217,15 @@ long track_through_rfcw(double **part, int64_t np, RFCW *rfcw, double **accepted
     nLeft = gpu_track_through_rfcw(np, rfcw, accepted, P_central, zEnd,
                                    run, i_pass, charge);
 #  ifdef GPU_VERIFY
+#    if USE_MPI
+    /* the device RFCW made trackRfCavityWithWakes()'s collective calls, its wakes' included; the CPU's
+     * routine would make them again on this rank only, so it isn't run, and the host takes the device's
+     * result for the checks that follow */
+    if (distributedBeam) {
+      forceParticlesToCpu("verify: RFCW tracked on the device under MPI");
+      return nLeft;
+    }
+#    endif
     /* If this is no longer set, a fallback has already tracked these particles on the CPU */
     if (getElementOnGpu()) {
       startCpuTimer();

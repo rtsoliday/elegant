@@ -56,6 +56,83 @@
     "short-island-first-order-stays",
     "short-run-threshold-5000-stays"
   ],
+  "mpi": {
+    "description": "Used only when a run has a --launcher (Pelegant). excluded_tests are left out of discovery (a test named on the command line still runs); gpu_activity_exempt_tests may run without CUDA activity. Each group gives its reason. Remove a group's tests as gpu-Pelegant takes their elements onto the device.",
+    "excluded_tests": [
+      {
+        "reason": "Pelegant refuses the median fiducial mode",
+        "tests": [
+          "cepl-opt-out",
+          "cepl-ramp",
+          "rftmez0-cavity",
+          "tmcf-cavity",
+          "tmcf-opt-out",
+          "twmta-linac",
+          "twmta-losses",
+          "twmta-opt-out",
+          "twpl-opt-out",
+          "twpl-wave"
+        ]
+      },
+      {
+        "reason": "CPU Pelegant can't open the CSRDRIFT Stupakov output (run.stup is locked, as if more than one rank opens it)",
+        "tests": [
+          "csr-drift-stupakov-output"
+        ]
+      },
+      {
+        "reason": "CPU Pelegant exits with status 1 and no message when a CWIGGLER has FIELD_OUTPUT",
+        "tests": [
+          "isr-small-batches",
+          "magnet-cwiggler-field-output",
+          "magnet-cwiggler-output-isr-mixed"
+        ]
+      },
+      {
+        "reason": "CPU Pelegant stops with a segmentation fault in RMDF",
+        "tests": [
+          "rmdf-invalid"
+        ]
+      },
+      {
+        "reason": "CPU Pelegant doesn't finish FTABLE with VERBOSE=1",
+        "tests": [
+          "ftable-cpu-options"
+        ]
+      }
+    ],
+    "gpu_activity_exempt_tests": [
+      {
+        "reason": "LSCDRIFT with no time spread: with a distributed beam gpuTrackLscdriftMpi() makes that step on the host with the CPU's loop",
+        "tests": [
+          "lsc-zero-time-spread"
+        ]
+      },
+      {
+        "reason": "each rank batches only its share of the search (a quarter with -np 4): the line searches' 58 trials a rank are below the element thresholds in auto mode, and the footprint's 21 points a rank below the fused tune program's 64",
+        "tests": [
+          "search-aperture-csbend-high-order",
+          "search-aperture-radiation",
+          "search-tune-footprint-device-history"
+        ]
+      },
+      {
+        "reason": "each worker holds only its share of the beam (a third with -np 4), below the thresholds these cases are built around, and the small-beam and short-island cost rules that could still send it are serial only",
+        "tests": [
+          "resident-floor-ring",
+          "resident-floor-ring-final",
+          "resident-floor-ring-output",
+          "short-island-goes",
+          "short-island-second-order-goes",
+          "short-run-threshold-6500-goes",
+          "small-beam-kick-ring",
+          "small-beam-returns-after-losses",
+          "small-beam-ring-no-copies",
+          "small-beam-short-runs-pay"
+        ]
+      }
+    ]
+  },
   "gpu_environment_by_test": {
     "obstruction-data-*": {
       "ELEGANT_GPU_MODE": "auto"
@@ -76,6 +153,10 @@
     },
     "search-momentum-*": {
       "ELEGANT_GPU_MODE": "auto"
+    },
+    "mpi-search-small-shares": {
+      "ELEGANT_GPU_MIN_BATCHED_TUNE_PARTICLES": "2",
+      "ELEGANT_GPU_MIN_BATCHED_SEARCH_PARTICLES": "2"
     },
     "search-aperture-csbend-high-order": {
       "ELEGANT_GPU_MODE": "auto"
@@ -218,6 +299,9 @@
     },
     "beambeam-opt-out": {
       "ELEGANT_GPU_ENABLE_BEAMBEAM": "0"
+    },
+    "mpi-rank-loses-all-bunched": {
+      "ELEGANT_GPU_MIN_RFMODE_PARTICLES": "64"
     },
     "rftmez0-opt-out": {
       "ELEGANT_GPU_ENABLE_RFTMEZ0": "0"

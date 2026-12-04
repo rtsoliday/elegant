@@ -43,6 +43,11 @@ void track_through_trwake(double **part0, int64_t np0, TRWAKE *wakeData, double 
 #endif
 
 #ifdef HAVE_GPU
+#  if USE_MPI
+  long gpuOneBunch = 0;
+  /* with a distributed beam the device path comes after set_up_trwake(), below */
+  if (!distributedBeam)
+#  endif
   if (getElementOnGpu()) {
     long gpuBunchedWakeAction = gpu_trwake_bunched_mode_action(np0, wakeData, charge);
     if (gpuBunchedWakeAction == GPU_BUNCHED_WAKE_UNSUPPORTED) {
@@ -64,13 +69,35 @@ void track_through_trwake(double **part0, int64_t np0, TRWAKE *wakeData, double 
 
   set_up_trwake(wakeData, run, i_pass, np0, charge);
 
+#if defined(HAVE_GPU) && USE_MPI
+  /* Every worker joins the bunch count, on the device or not; a one-bunch beam on the device then makes the
+   * rest of this routine's collective calls in gpu_track_through_trwake_mpi() */
+  if (distributedBeam && isSlave) {
+    long idSlots = (charge && wakeData->bunchedBeamMode) ? charge->idSlotsPerBunch : 0;
+    if (gpu_mpi_one_bunch_on_device(T_TRWAKE, wakeData->bunchedBeamMode, np0, part0, &idSlots)) {
+      gpu_track_through_trwake_mpi(np0, wakeData, Po, run, i_pass, charge);
+#  ifdef GPU_VERIFY
+      forceParticlesToCpu("verify: TRWAKE tracked on the device under MPI");
+#  endif
+      return;
+    }
+    gpuOneBunch = idSlots == 0;
+    if (getElementOnGpu())
+      part0 = forceParticlesToCpu("TRWAKE CPU path under MPI");
+  }
+#endif
+
   if (i_pass >= (wakeData->rampPasses - 1))
     rampFactor = 1;
   else
     rampFactor = (i_pass + 1.0) / wakeData->rampPasses;
 
   if (isSlave || !distributedBeam) {
-    index_bunch_assignments(part0, np0, (charge && wakeData->bunchedBeamMode) ? charge->idSlotsPerBunch : 0, Po, &time0, &ibParticle, &ipBucket, &npBucket, &nBuckets, -1);
+    index_bunch_assignments(part0, np0,
+#if defined(HAVE_GPU) && USE_MPI
+                            gpuOneBunch ? 0 :
+#endif
+                            (charge && wakeData->bunchedBeamMode) ? charge->idSlotsPerBunch : 0, Po, &time0, &ibParticle, &ipBucket, &npBucket, &nBuckets, -1);
 
     for (iBucket = 0; iBucket < nBuckets; iBucket++) {
       if (wakeData->bunchedBeamMode && 

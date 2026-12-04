@@ -262,18 +262,16 @@ static GPU_PORT_TYPE *gpuPortType(long type) {
   return NULL;
 }
 
-/* Each type is on by default; ELEGANT_GPU_ENABLE_<TYPE>=0 keeps it on the CPU.  gpu-Pelegant keeps them
- * off: they were checked with the serial build. */
+/* Each type is on by default; ELEGANT_GPU_ENABLE_<TYPE>=0 keeps it on the CPU.  gpu-Pelegant too since
+ * November 19, 2026: with a distributed beam each device path makes its CPU routine's collective calls
+ * (the BUMPER and MBUMPER fiducial time, PFILTER's percentiles and centered reference, CLEAN's centroids
+ * and deviations, EMITTANCE's particle count), and SLICE and the types that track on a host copy run the
+ * CPU code with its calls. */
 static void gpuPortReadSettings(void) {
   long i;
 
-  for (i = 0; i < GPU_PORT_TYPES; i++) {
-#if USE_MPI
-    gpuPortTypes[i].enabled = 0;
-#else
+  for (i = 0; i < GPU_PORT_TYPES; i++)
     gpuPortTypes[i].enabled = !gpuEnvSet(gpuPortTypes[i].setting) || gpuEnvFlag(gpuPortTypes[i].setting);
-#endif
-  }
 }
 
 static void gpuPortDescribeSettings(void) {
@@ -301,7 +299,7 @@ static long gpuPortElementEligible(ELEMENT_LIST *eptr, long nParticles, long *el
   return 1;
 }
 
-#if !USE_MPI
+/* also built with MPI: the short-island rule uses it there too */
 static void gpuPortSmallBeamCost(ELEMENT_LIST *eptr, double *cpuNs, double *deviceUs) {
   GPU_PORT_TYPE *port = gpuPortType(eptr->type);
 
@@ -310,7 +308,6 @@ static void gpuPortSmallBeamCost(ELEMENT_LIST *eptr, double *cpuNs, double *devi
     *deviceUs += port->deviceUs;
   }
 }
-#endif
 
 /* The CPU's swap order: a particle lost at i trades rows with the last one not yet looked at, which is
  * then looked at in its place.  Gathers the rows on the device and returns the particles left. */
@@ -588,6 +585,22 @@ static long gpuPortRotation(double angle, double *cosA, double *sinA) {
 /* 1 when the device tracked the call; 0 when track_through_mkicker() must (settings it stops on).  Its
  * set-up reads the waveform file on the host, and the fiducial time is its sum, in particle order, over a
  * read-only copy of the beam. */
+/* The mean time of the fiducial bunch, track_through_kicker()'s and track_through_mkicker()'s: with a
+ * distributed beam the workers sum the count and the times (two MPI_Allreduce calls over the workers) */
+static double gpuPortKickerMeanTime(double sum, long nParticles) {
+#if USE_MPI
+  if (distributedBeam) {
+    int64_t np = nParticles, npTotal;
+    double sumTotal;
+
+    MPI_Allreduce(&np, &npTotal, 1, MPI_INT64_T, MPI_SUM, workers);
+    MPI_Allreduce(&sum, &sumTotal, 1, MPI_DOUBLE, MPI_SUM, workers);
+    return sumTotal / npTotal;
+  }
+#endif
+  return sum / nParticles;
+}
+
 long gpu_track_mbumper(double **particle, long nParticles, void *element, double pCentral, long pass,
                        long defaultOrder) {
   MKICKER *kicker = (MKICKER *)element;
@@ -627,7 +640,7 @@ long gpu_track_mbumper(double **particle, long nParticles, void *element, double
 
       for (ip = 0; ip < nParticles; ip++)
         t0 += part[ip][4] / (c_mks * beta_from_delta(pCentral, part[ip][5]));
-      t0 /= nParticles;
+      t0 = gpuPortKickerMeanTime(t0, nParticles);
       t0 += trackingClockOffset();
       kicker->t_fiducial = t0;
       kicker->fiducial_seen = 1;
@@ -1534,6 +1547,29 @@ static void gpuPortCpuDone(void) {
   gpuRecordWallSeconds();
 }
 
+#ifdef GPU_VERIFY
+/* 1 when the CPU routine's second run in the verify build would make its collective calls on this rank alone
+ * (a distributed beam): the device's result, losses included, then goes to the host as it is, and the
+ * comparison with CPU Pelegant checks it */
+static long gpuPortVerifyRerunMakesMpiCalls(long nLeft, long n0, long workerCalls, const char *reason) {
+#  if USE_MPI
+  /* workerCalls: the routine's calls are made by every worker (CLEAN), not only with a distributed beam */
+  if (workerCalls ? isSlave : distributedBeam) {
+    /* gpuCopyApertureLossRowsToHost() leaves the lost rows to the CPU's second run in this build */
+    if (nLeft < n0)
+      gpuCopyDeviceRowsToHost(nLeft, n0 - nLeft, reason);
+    forceParticlesToCpu(reason);
+    return 1;
+  }
+#  endif
+  (void)nLeft;
+  (void)n0;
+  (void)workerCalls;
+  (void)reason;
+  return 0;
+}
+#endif
+
 /* One filter pass on the first nParticles particles; the particles left */
 static long gpuPortPfilterPass(long nParticles, GPU_PFILTER_DATA *data) {
   unsigned long long counters[4];
@@ -1591,7 +1627,13 @@ long gpu_track_pfilter(double **initial, void *element, long np, double **accept
       upper[count] = 1;
       level[count++] = 100 - pfilter->upperFraction * 100;
     }
-    compute_percentiles(limit, level, count, deltaBuffer, np);
+#if SDDS_MPI_IO
+    /* track_through_pfilter()'s percentiles over all ranks */
+    if (distributedBeam)
+      approximate_percentiles_p(limit, level, count, deltaBuffer, np, pfilter->bins);
+    else
+#endif
+      compute_percentiles(limit, level, count, deltaBuffer, np);
     for (i = 0; i < 2; i++) {
       if (level[i] < 0)
         break;
@@ -1622,13 +1664,31 @@ long gpu_track_pfilter(double **initial, void *element, long np, double **accept
   }
   if (pfilter->deltaLimit >= 0) {
     reference = 0.0;
-    if (pfilter->beamCentered && nLeft > 0) {
+    if (pfilter->beamCentered) {
       int code5 = 5;
-      double error = 0.0, *delta = gpuPortHostColumns(nLeft, 1, &code5, Po, "PFILTER delta column");
+      double error = 0.0, *delta;
       long ip;
-      for (ip = 0; ip < nLeft; ip++)
-        reference = KahanPlus(reference, delta[ip], &error);
-      reference /= nLeft;
+      if (nLeft > 0
+#if USE_MPI
+          && isSlave
+#endif
+      ) {
+        delta = gpuPortHostColumns(nLeft, 1, &code5, Po, "PFILTER delta column");
+        for (ip = 0; ip < nLeft; ip++)
+          reference = KahanPlus(reference, delta[ip], &error);
+      }
+#if USE_MPI
+      /* track_through_pfilter()'s sums over all ranks, and its divisor */
+      if (distributedBeam) {
+        int64_t itop = nLeft - 1, itopTotal;
+        double referenceTotal;
+        MPI_Allreduce(&itop, &itopTotal, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(&reference, &referenceTotal, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        reference = referenceTotal / (itopTotal + n_processors);
+      } else
+#endif
+        if (nLeft > 0)
+          reference /= nLeft;
     }
     d.mode = GPU_PFILTER_DELTA;
     d.reference = reference;
@@ -1637,10 +1697,12 @@ long gpu_track_pfilter(double **initial, void *element, long np, double **accept
   }
   gpuMarkDeviceChanged(nLeft);
 #ifdef GPU_VERIFY
-  *pfilter = before;
-  startCpuTimer();
-  cpuLeft = track_through_pfilter(gpuBase.coord, pfilter, n0, NULL, z, Po);
-  gpuPortVerifyLosses(nLeft, cpuLeft, n0, "track_through_pfilter");
+  if (!gpuPortVerifyRerunMakesMpiCalls(nLeft, n0, 0, "verify: PFILTER tracked on the device under MPI")) {
+    *pfilter = before;
+    startCpuTimer();
+    cpuLeft = track_through_pfilter(gpuBase.coord, pfilter, n0, NULL, z, Po);
+    gpuPortVerifyLosses(nLeft, cpuLeft, n0, "track_through_pfilter");
+  }
 #else
   if (nLeft < n0)
     gpuCopyApertureLossRowsToHost(nLeft, n0, "PFILTER lost particles");
@@ -1762,15 +1824,29 @@ long gpu_track_clean(double **initial, void *element, long np, double **accepted
     for (j = 0; j < 6; j++)
       centroid[j] += columns[j * np + ip];
   }
+#if USE_MPI
+  /* remove_outlier_particles()'s sums over the workers */
+  if (isSlave) {
+    double sum[6];
+    long countTotal;
+
+    MPI_Allreduce(centroid, sum, 6, MPI_DOUBLE, MPI_SUM, workers);
+    memcpy(centroid, sum, sizeof(double) * 6);
+    MPI_Allreduce(&count, &countTotal, 1, MPI_LONG, MPI_SUM, workers);
+    count = countTotal;
+  }
+#endif
   if (!count) {
     status = gpuCudaPortMarkTail(gpuBase.deviceCoord, 0, np, (int)gpuBase.deviceStride, z, Po);
     if (status != 0)
       gpuFatalStatus("CLEAN lost particles", status);
     gpuMarkDeviceChanged(0);
 #ifdef GPU_VERIFY
-    startCpuTimer();
-    gpuPortVerifyLosses(0, remove_outlier_particles(gpuBase.coord, clean, np, NULL, z, Po), np,
-                        "remove_outlier_particles");
+    if (!gpuPortVerifyRerunMakesMpiCalls(0, np, 1, "verify: CLEAN tracked on the device under MPI")) {
+      startCpuTimer();
+      gpuPortVerifyLosses(0, remove_outlier_particles(gpuBase.coord, clean, np, NULL, z, Po), np,
+                          "remove_outlier_particles");
+    }
 #else
     gpuCopyApertureLossRowsToHost(0, np, "CLEAN lost particles");
 #endif
@@ -1786,6 +1862,14 @@ long gpu_track_clean(double **initial, void *element, long np, double **accepted
         if (!isnan(value) && !isinf(value))
           stDev[j] += sqr(centroid[j] - value);
       }
+#if USE_MPI
+    if (isSlave) {
+      double sum[6];
+
+      MPI_Allreduce(stDev, sum, 6, MPI_DOUBLE, MPI_SUM, workers);
+      memcpy(stDev, sum, sizeof(double) * 6);
+    }
+#endif
     for (j = 0; j < 6; j++)
       stDev[j] = sqrt(stDev[j] / count);
   }
@@ -1810,9 +1894,11 @@ long gpu_track_clean(double **initial, void *element, long np, double **accepted
   nLeft = counters[0] ? gpuPortSwapOrder(np, "CLEAN loss order") : np;
   gpuMarkDeviceChanged(nLeft);
 #ifdef GPU_VERIFY
-  startCpuTimer();
-  gpuPortVerifyLosses(nLeft, remove_outlier_particles(gpuBase.coord, clean, np, NULL, z, Po), np,
-                      "remove_outlier_particles");
+  if (!gpuPortVerifyRerunMakesMpiCalls(nLeft, np, 1, "verify: CLEAN tracked on the device under MPI")) {
+    startCpuTimer();
+    gpuPortVerifyLosses(nLeft, remove_outlier_particles(gpuBase.coord, clean, np, NULL, z, Po), np,
+                        "remove_outlier_particles");
+  }
 #else
   if (nLeft < np)
     gpuCopyApertureLossRowsToHost(nLeft, np, "CLEAN lost particles");
@@ -1834,6 +1920,13 @@ long gpu_track_emittance(double **particle, long np, double pCentral, void *elem
   (void)particle;
   if (np <= 0)
     return 0;
+#if USE_MPI
+  /* transformEmittances()'s particle count, to the master, which stops below 10 */
+  if (distributedBeam) {
+    int64_t npLocal = np, npTotal = np;
+    MPI_Reduce(&npLocal, &npTotal, 1, MPI_INT64_T, MPI_SUM, 0, MPI_COMM_WORLD);
+  }
+#endif
   startGpuTimer();
   part = copyParticlesToCpuReadOnly("EMITTANCE beam sums");
   saveOnGpu = gpuBase.elementOnGpu;
@@ -1873,9 +1966,11 @@ long gpu_track_emittance(double **particle, long np, double pCentral, void *elem
     gpuRecordHelperKernel(milliseconds);
     gpuMarkDeviceChanged(np);
 #ifdef GPU_VERIFY
-    startCpuTimer();
-    transformEmittances(gpuBase.coord, np, pCentral, ee);
-    compareGpuCpu(np, "transformEmittances");
+    if (!gpuPortVerifyRerunMakesMpiCalls(np, np, 0, "verify: EMITTANCE made on the device under MPI")) {
+      startCpuTimer();
+      transformEmittances(gpuBase.coord, np, pCentral, ee);
+      compareGpuCpu(np, "transformEmittances");
+    }
 #endif
   }
   gpuRecordWallSeconds();
@@ -3044,7 +3139,7 @@ long gpu_track_kicker(double **particle, long nParticles, void *element, double 
 
       for (ip = 0; ip < nParticles; ip++)
         t0 += part[ip][4] / (c_mks * beta_from_delta(pCentral, part[ip][5]));
-      t0 /= nParticles;
+      t0 = gpuPortKickerMeanTime(t0, nParticles);
       t0 += trackingClockOffset();
       kicker->t_fiducial = t0;
       kicker->fiducial_seen = 1;

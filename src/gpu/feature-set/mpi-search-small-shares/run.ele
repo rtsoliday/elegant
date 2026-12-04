@@ -1,0 +1,117 @@
+! Four searches with fewer jobs than the 4 ranks of the MPI feature runs, so some ranks have no share of a batch:
+! a frequency map of 3 points, a tune footprint whose x-y grid has 3 points (its energy scan has a share on every rank,
+! since Pelegant makes ndelta a multiple of the ranks), a momentum aperture of one element with
+! output_mode=1 (two jobs, its sides), and a one-line aperture search of 3 trials and then one trial a split, which
+! every rank must check, whether or not it tracked one.  suite.json lowers the batch thresholds for this case, so
+! each search is batched as gpu-elegant batches it.  In serial elegant they are ordinary small searches.
+&run_setup
+  lattice = "lattice.lte",
+  use_beamline = "RING0",
+  p_central_mev = 6000,
+  default_order = 2,
+  rootname = "run",
+  semaphore_file = "%s.done",
+  tracking_updates = 0,
+&end
+&run_control
+  n_passes = 64,
+&end
+&frequency_map
+  output = "%s.fma",
+  nx = 3,
+  ny = 1,
+  xmin = 1e-4,
+  xmax = 3e-3,
+  ymin = 1e-4,
+  ymax = 1e-4,
+  ndelta = 1,
+  include_changes = 1,
+  verbosity = 0
+&end
+
+&run_setup
+  lattice = "lattice.lte",
+  use_beamline = "RING0",
+  p_central_mev = 6000,
+  default_order = 2,
+  rootname = "run",
+  semaphore_file = "%s.done",
+  tracking_updates = 0,
+&end
+&run_control
+  n_passes = 64,
+&end
+&twiss_output
+  matched = 1
+&end
+&tune_footprint
+  delta_output = "%s.dtf",
+  xy_output = "%s.xyf",
+  delta_min = -0.002,
+  delta_max = 0.002,
+  ndelta = 8,
+  chromaticity_fit_order = 2,
+  xmin = 1e-6,
+  xmax = 0.002,
+  ymin = 1e-6,
+  ymax = 0.002,
+  nx = 3,
+  ny = 1,
+  immediate = 1,
+  filtered_output = 0,
+  quadratic_spacing = 0,
+  verbosity = 0
+&end
+
+&run_setup
+  lattice = "lattice.lte",
+  use_beamline = "RING",
+  p_central_mev = 6000,
+  default_order = 2,
+  rootname = "run",
+  semaphore_file = "%s.done",
+  tracking_updates = 0,
+&end
+&run_control
+  n_passes = 16,
+&end
+&momentum_aperture
+  output = "%s.mmap",
+  x_initial = 1e-6,
+  y_initial = 1e-6,
+  delta_negative_limit = -0.05,
+  delta_positive_limit = 0.05,
+  delta_step_size = 0.0025,
+  steps_back = 1,
+  split_step_divisor = 10,
+  splits = 1,
+  process_elements = 1,
+  output_mode = 1,
+  include_name_pattern = "QF",
+  fiducialize = 0,
+  soft_failure = 1,
+&end
+
+&run_setup
+  lattice = "lattice.lte",
+  use_beamline = "RING0",
+  p_central_mev = 6000,
+  default_order = 2,
+  rootname = "run",
+  semaphore_file = "%s.done",
+  tracking_updates = 0,
+  load_balancing_on = 0,
+&end
+&run_control
+  n_passes = 64,
+&end
+&find_aperture
+  mode = "one-line",
+  xmax = 0.006,
+  ymax = 0.006,
+  nx = 3,
+  n_splits = 2,
+  split_fraction = 0.5,
+  output = "%s.aper",
+  verbosity = 0,
+&end

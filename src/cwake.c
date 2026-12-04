@@ -194,6 +194,11 @@ void track_through_cwake(double **part0, long np0, CWAKE *cw, double *PoInput,
 #endif
 
 #ifdef HAVE_GPU
+#  if USE_MPI
+  long gpuOneBunch = 0;
+  /* with a distributed beam the device path comes after set_up_cwake(), below */
+  if (!distributedBeam)
+#  endif
   if (getElementOnGpu()) {
     double gpuPoInput = *PoInput;
     long action = gpu_cwake_bunched_mode_action(np0, cw, charge);
@@ -229,6 +234,23 @@ void track_through_cwake(double **part0, long np0, CWAKE *cw, double *PoInput,
 
   /* Load wake file and populate enabled[] before we make allocation decisions. */
   set_up_cwake(cw, run, i_pass, np0, charge);
+#if defined(HAVE_GPU) && USE_MPI
+  /* Every worker joins the bunch count, on the device or not; a one-bunch beam on the device then makes the
+   * rest of this routine's collective calls in gpu_track_through_cwake_mpi() */
+  if (distributedBeam && isSlave) {
+    long idSlots = (charge && cw->bunchedBeamMode) ? charge->idSlotsPerBunch : 0;
+    if (gpu_mpi_one_bunch_on_device(T_CWAKE, cw->bunchedBeamMode, np0, part0, &idSlots)) {
+      gpu_track_through_cwake_mpi(np0, cw, PoInput, run, i_pass, charge);
+#  ifdef GPU_VERIFY
+      forceParticlesToCpu("verify: CWAKE tracked on the device under MPI");
+#  endif
+      return;
+    }
+    gpuOneBunch = idSlots == 0;
+    if (getElementOnGpu())
+      part0 = forceParticlesToCpu("CWAKE CPU path under MPI");
+  }
+#endif
 
   needI = cw->enabled[CWAKE_WZ] ||
           cw->enabled[CWAKE_QX] || cw->enabled[CWAKE_QY] ||
@@ -248,6 +270,9 @@ void track_through_cwake(double **part0, long np0, CWAKE *cw, double *PoInput,
     Po = *PoInput;
 
     index_bunch_assignments(part0, np0,
+#if defined(HAVE_GPU) && USE_MPI
+                            gpuOneBunch ? 0 :
+#endif
                             (charge && cw->bunchedBeamMode) ? charge->idSlotsPerBunch : 0,
                             Po, &time0, &ibParticle, &ipBucket, &npBucket, &nBuckets, -1);
 #if USE_MPI

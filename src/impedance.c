@@ -256,6 +256,11 @@ void track_through_impedance(double **part0, long np0, IMPEDANCE *imp,
 #endif
 
 #ifdef HAVE_GPU
+#  if USE_MPI
+  long gpuOneBunch = 0;
+  /* with a distributed beam the device path comes after set_up_impedance(), below */
+  if (!distributedBeam)
+#  endif
   if (getElementOnGpu()) {
     long action = gpu_impedance_bunched_mode_action(np0, imp, charge);
     if (action == GPU_BUNCHED_WAKE_UNSUPPORTED) {
@@ -292,8 +297,29 @@ void track_through_impedance(double **part0, long np0, IMPEDANCE *imp,
   needTransverseX = imp->enabled[IMPEDANCE_ZXD];
   needTransverseY = imp->enabled[IMPEDANCE_ZYD];
 
+#if defined(HAVE_GPU) && USE_MPI
+  /* Every worker joins the bunch count, on the device or not; a one-bunch beam on the device then makes the
+   * rest of this routine's collective calls in gpu_track_through_impedance_mpi() */
+  if (distributedBeam && isSlave) {
+    long idSlots = (charge && imp->bunchedBeamMode) ? charge->idSlotsPerBunch : 0;
+    if (gpu_mpi_one_bunch_on_device(T_IMPEDANCE, imp->bunchedBeamMode, np0, part0, &idSlots)) {
+      gpu_track_through_impedance_mpi(np0, imp, Po, run, i_pass, charge);
+#  ifdef GPU_VERIFY
+      forceParticlesToCpu("verify: IMPEDANCE tracked on the device under MPI");
+#  endif
+      return;
+    }
+    gpuOneBunch = idSlots == 0;
+    if (getElementOnGpu())
+      part0 = forceParticlesToCpu("IMPEDANCE CPU path under MPI");
+  }
+#endif
+
   if (isSlave || !distributedBeam) {
     index_bunch_assignments(part0, np0,
+#if defined(HAVE_GPU) && USE_MPI
+                            gpuOneBunch ? 0 :
+#endif
                             (charge && imp->bunchedBeamMode) ? charge->idSlotsPerBunch : 0,
                             Po, &time0, &ibParticle, &ipBucket, &npBucket, &nBuckets, -1);
 #if USE_MPI

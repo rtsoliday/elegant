@@ -1,0 +1,26 @@
+! Under MPI one rank loses every particle before CSRCSBENDs and CSRDRIFTs (the Stupakov model with and without a wake, and CSR=0), over two passes; the device ranks must make the CPU routines' collective calls (see lattice.lte). In serial elegant it is an ordinary loss of half the beam.
+&run_setup
+  lattice = "lattice.lte",
+  use_beamline = "RING",
+  p_central = 11742,
+  default_order = 2,
+  rootname = run,
+  output = "%s.out",
+  centroid = "%s.cen",
+  sigma = "%s.sig",
+  losses = "%s.los",
+  semaphore_file = "%s.done",
+  random_number_seed = 987654321,
+  tracking_updates = 0,
+  show_element_timing = 0,
+  load_balancing_on = 0,
+&end
+&run_control
+  n_passes = 2,
+&end
+&sdds_beam
+  input = "beam.sdds",
+  input_type = "elegant",
+&end
+&track
+&end

@@ -1,0 +1,54 @@
+! Beam sums per element under MPI with the beam on the device: each worker takes its share of the centroid and
+! sigma sums from the device, and every rank still makes Pelegant's MPI reductions.  The first run has spin
+! (spin centroids), the WATCH's sparse sums and an RCOL that leaves the ranks different numbers of particles; the
+! sigma file's s and t extremes are taken about the whole beam's centroid.  The second run sets
+! exact_normalized_emittance, whose sums stay on the CPU on every rank.  In serial elegant these are ordinary
+! centroid and sigma files.
+&run_setup
+  lattice = "lattice.lte",
+  use_beamline = "RING",
+  p_central_mev = 3000,
+  default_order = 2,
+  rootname = "spin",
+  output = "%s.out",
+  centroid = "%s.cen",
+  sigma = "%s.sig",
+  semaphore_file = "%s.done",
+  tracking_updates = 0,
+  random_number_seed = 987654321,
+  spin_tracking = 1,
+  load_balancing_on = 0,
+&end
+&run_control n_passes = 3 &end
+&bunched_beam
+  n_particles_per_bunch = 2000,
+  emit_x = 2e-7, beta_x = 8, alpha_x = 0,
+  emit_y = 2e-7, beta_y = 8, alpha_y = 0,
+  sigma_dp = 5e-4, sigma_s = 1e-3,
+  spin[0] = 0.6, 0, 0.8,
+&end
+&track &end
+
+&global_settings exact_normalized_emittance = 1 &end
+&run_setup
+  lattice = "lattice.lte",
+  use_beamline = "RING",
+  p_central_mev = 3000,
+  default_order = 2,
+  rootname = "exact",
+  output = "%s.out",
+  centroid = "%s.cen",
+  sigma = "%s.sig",
+  semaphore_file = "%s.done",
+  tracking_updates = 0,
+  random_number_seed = 987654321,
+  load_balancing_on = 0,
+&end
+&run_control n_passes = 3 &end
+&bunched_beam
+  n_particles_per_bunch = 2000,
+  emit_x = 2e-7, beta_x = 8, alpha_x = 0,
+  emit_y = 2e-7, beta_y = 8, alpha_y = 0,
+  sigma_dp = 5e-4, sigma_s = 1e-3,
+&end
+&track &end

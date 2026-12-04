@@ -11,6 +11,9 @@ long gpu_rfmode_single_bunch_supported(long nParticles,
                                         long bunchedBeamMode,
                                         void *charge);
 double gpu_rfmode_time_mean(long nParticles, double pCentral);
+double gpu_rfmode_time_sum(long nParticles, double pCentral);
+long gpu_mpi_one_bunch_on_device(long elementType, long bunchedBeamMode, long nParticles,
+                                 double **part, long *idSlotsPerBunch);
 long gpu_rfmode_histogram(long nParticles, double pCentral,
                           long bins, double tmin, double dt,
                           long *histogram, long *firstBin,

@@ -78,6 +78,7 @@ long gpu_copy_csbend_csr_dgamma(double *dGamma, long nBins);
 void gpu_clear_csr_wake_cpu_shadow(void);
 long gpu_copy_csr_wake_cpu_shadow(double *dGamma, long nBins);
 void gpu_exactDrift(long np, double length);
+void gpu_csr_drift_plain(long np, long linearOptics, double length);
 void gpu_addCorrectorRadiationKick();
 
 #ifdef __cplusplus

@@ -1722,6 +1722,7 @@ void dump_particle_histogram(HISTOGRAM *histogram, long step, long pass, double 
           gpuMinimum[icoord] = lower;
           gpuMaximum[icoord] = upper;
         }
+#  if !USE_MPI
         if (histogram->count == 0 || !histogram->fixedBinSize) {
           range = histogram->binSizeFactor * (upper - lower);
           histogram->binSize[icoord] = range / histogram->bins;
@@ -1731,11 +1732,16 @@ void dump_particle_histogram(HISTOGRAM *histogram, long step, long pass, double 
         range *= (1 + 1e-12);
         gpuLower[icoord] = center - range / 2;
         gpuUpper[icoord] = center + range / 2;
+#  endif
       }
+#  if !USE_MPI
       gpu_histogram_bins(particles, Po,
                          histogram->startPID, histogram->endPID,
                          histogram->bins, gpuCoordinateMask,
                          t0, gpuLower, gpuUpper, gpuFrequency);
+#  endif
+      /* With MPI the bins use the range over all the ranks, so each coordinate is binned in the loop
+       * below, after find_global_min_max() */
     }
   }
 #endif
@@ -1827,6 +1833,14 @@ void dump_particle_histogram(HISTOGRAM *histogram, long step, long pass, double 
 #endif
     ) {
 #ifdef HAVE_GPU
+#  if USE_MPI
+      gpuLower[icoord] = lower;
+      gpuUpper[icoord] = upper;
+      gpu_histogram_bins(particles, Po,
+                         histogram->startPID, histogram->endPID,
+                         histogram->bins, 1U << icoord,
+                         t0, gpuLower, gpuUpper, gpuFrequency);
+#  endif
       memcpy(frequency, gpuFrequency + icoord * histogram->bins,
              sizeof(*frequency) * histogram->bins);
 #endif

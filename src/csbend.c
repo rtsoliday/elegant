@@ -2688,7 +2688,7 @@ static void compareCSR_LAST_WAKE(const CSR_LAST_WAKE *gpuWake,
 }
 #endif
 
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
 static long csrDriftUsesCsrState(CSRDRIFT *csrDrift) {
   return csrDrift && (csrDrift->csr || csrDrift->LSCBins);
 }
@@ -2780,6 +2780,12 @@ static long csrResidentSimpleInitialTransformAvailable(
 }
 #endif
 
+#if defined(HAVE_GPU) && USE_MPI
+static long binParticleCoordinateInRange(double **hist, long *maxBins, double lower, double binSize,
+                                         long bins, double **particleCoord, long nParticles,
+                                         long coordinateIndex);
+#endif
+
 #ifdef HAVE_GPU
 long track_through_csbendCSR_cuda_resident_entry(
   double **part, int64_t n_part, CSRCSBEND *csbend, double p_error,
@@ -2835,10 +2841,10 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
   double macroParticleCharge, CSRConstant, gamma2, gamma3;
   long iBin, iBinBehind;
   long csrInhibit = 0;
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
   long csrDgammaHostCurrent = 1;
 #endif
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
   long useGpuCsrResident = 0;
   long usedGpuCsrResident = 0;
   long gpuCsrResidentDeviceEntryDone = 0;
@@ -2875,6 +2881,15 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
     startGpuTimer();
     i_part = gpu_track_through_csbendCSR(n_part, csbend, p_error, Po, accepted, z_start, z_end, charge, rootname, maxamp, apContour, apFileData, eptr);
 #  ifdef GPU_VERIFY
+#    if USE_MPI
+    if (distributedBeam) {
+      /* A second run here would repeat the routine's collective calls on this rank alone.  Each device
+       * step was checked where it ran (histogram, wake, body slices), and the comparison with CPU
+       * Pelegant checks the rest. */
+      forceParticlesToCpu("verify: CSRCSBEND tracked on the device under MPI");
+      return i_part;
+    }
+#    endif
     startCpuTimer();
     /* Copy the csrWake global struct (it is reset below) */
     CSR_LAST_WAKE gpuCsrWake;
@@ -3190,7 +3205,7 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
   multipoleKicksDone += n_part * csbend->nSlices * (csbend->integration_order == 4 ? 4 : 1);
 #endif
 
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
   if (csrGpuCsbendDeviceEntryRequested) {
     if (n_partMoreThanOne &&
         gpu_csr_csbend_apertures_supported(&apertureData) &&
@@ -3208,7 +3223,7 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
   }
 #endif
 
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
   if (!gpuCsrResidentDeviceEntryDone && (isSlave || !distributedBeam)) {
 #else
   if (isSlave || !distributedBeam) {
@@ -3304,7 +3319,7 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
       }
     }
   }
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
   useGpuCsrResident =
     n_partMoreThanOne &&
     gpu_csr_csbend_apertures_supported(&apertureData) &&
@@ -3327,7 +3342,7 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
       break;
     if (isSlave || !distributedBeam) {
       if (!csbend->backtrack || kick != 0) {
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
         long gpuCsrResidentBodyDone = 0;
         if (useGpuCsrResident) {
           gpuCsrResidentBodyDone =
@@ -3415,7 +3430,7 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
           }
         }
         n_part = i_top + 1;
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
         }
 #endif
       }
@@ -3472,7 +3487,7 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
 #else
     if (!csrInhibit && (distributedBeam || (!distributedBeam && n_partMoreThanOne))) { /* n_part could be 0 for some processors, which could cause synchronization problem */
 #endif
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
       long useGpuCsrResidentKick = 0;
 #endif
       /* compute CSR potential function */
@@ -3485,7 +3500,13 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
 	  /* maxBins = nBins; */
 	  nBins = 0;
 	}
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
+#  if USE_MPI
+        /* with a distributed beam the device's range is over all ranks (find_global_min_max()), and a
+         * host fallback after it bins in that range rather than finding it a second time */
+        long csrRangeShared = 0, sharedNBins = 0;
+        double sharedCtLower = 0, sharedCtUpper = 0, sharedDct = 0;
+#  endif
         nBinned = -1;
         if (useGpuCsrResident) {
           double gpuCtLower = ctLower, gpuCtUpper = ctUpper, gpuDct = dct;
@@ -3494,6 +3515,15 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
                 &gpuCtLower, &gpuCtUpper, &gpuDct, &gpuNBins,
                 csbend->binRangeFactor < 1.1 ? 1.1 : csbend->binRangeFactor,
                 n_part, Po) >= 0) {
+#  if USE_MPI
+            if (distributedBeam) {
+              csrRangeShared = 1;
+              sharedCtLower = gpuCtLower;
+              sharedCtUpper = gpuCtUpper;
+              sharedDct = gpuDct;
+              sharedNBins = gpuNBins;
+            }
+#  endif
             if (gpuNBins > maxBins) {
               maxBins = gpuNBins;
               if (!(ctHist = SDDS_Realloc(ctHist, sizeof(*ctHist) * maxBins)) ||
@@ -3524,6 +3554,15 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
           }
         }
         if (nBinned < 0) {
+#  if USE_MPI
+          if (csrRangeShared) {
+            ctLower = sharedCtLower;
+            ctUpper = sharedCtUpper;
+            dct = sharedDct;
+            nBins = sharedNBins;
+            nBinned = binParticleCoordinateInRange(&ctHist, &maxBins, ctLower, dct, nBins, part, n_part, 4);
+          } else {
+#  endif
           ctLower = ctUpper = 0;
           if ((dct = c_mks*csbend->binSize) > 0)
             nBins = 0;
@@ -3532,7 +3571,10 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
                                         &ctLower, &ctUpper, &dct, &nBins,
                                         csbend->binRangeFactor < 1.1 ? 1.1 : csbend->binRangeFactor,
                                         part, n_part, 4);
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
+#  if USE_MPI
+          }
+#  endif
         }
 #endif
 	if (lastMaxBins<maxBins) {
@@ -3746,7 +3788,7 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
             }
             dGamma[iBin] = T1[iBin] + T2[iBin];
           }
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
           csrDgammaHostCurrent = 1;
 #endif
 #ifdef HAVE_GPU
@@ -3775,7 +3817,7 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
       }
       if (isSlave || !distributedBeam) {
         if (CSRConstant) {
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
           if (useGpuCsrResidentKick &&
               gpu_apply_csbend_csr_kick_device(n_part, nBins, ctLower, dct, Po, rho0)) {
             if (!csrDgammaHostCurrent && kick == (csbend->nSlices - 1)) {
@@ -3817,7 +3859,7 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
               */
             }
           });
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
           }
 #endif
         }
@@ -3931,9 +3973,15 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
     }
   }
 
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
   skipGpuCsrDriftPrep =
     usedGpuCsrResident && !csrDriftCsbendFinalPrepNeededFollows(eptr);
+#  if USE_MPI
+  /* The preparation below makes collective calls (the range, the histogram's sums, rms_emittance_p()),
+   * and a rank on the CPU always makes them, so with a distributed beam a device rank does too */
+  if (distributedBeam)
+    skipGpuCsrDriftPrep = 0;
+#  endif
   if (useGpuCsrResident) {
     /* The CSRDRIFT preparation below bins c*t, so the transform that converts
      * it to distance has to come after that preparation when it runs. */
@@ -3958,7 +4006,7 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
 #endif
 
   if (!csbend->binOnce && n_partMoreThanOne && !csrInhibit && !csbend->csrBlock
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
       && !skipGpuCsrDriftPrep
 #endif
       ) {
@@ -3966,7 +4014,7 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
 #ifdef DEBUG
     fprintf(stderr, "Preparing data for CSRDRIFT, in case one follows\n");
 #endif
-#if defined(HAVE_GPU) && defined(GPU_VERIFY) && !USE_MPI
+#if defined(HAVE_GPU) && defined(GPU_VERIFY)
     if (usedGpuCsrResident)
       gpu_verify_csr_drift_prep_coordinates(part, n_part);
 #endif
@@ -4021,7 +4069,7 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
 
   i_top = n_part - 1;
   if ((isSlave || !distributedBeam)
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
       && !gpuCsrResidentFinalDone
 #endif
       ) {
@@ -4120,7 +4168,7 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
   }
 
   if (n_partMoreThanOne && !csbend->csrBlock
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
       && !skipGpuCsrDriftPrep
 #endif
       ) {
@@ -4150,7 +4198,7 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
     fprintf(stderr, "rms bunch length = %le, percentile bunch length (68, 90) = %le, %le\n",
             csrWake.rmsBunchLength, csrWake.perc68BunchLength, csrWake.perc90BunchLength);
 #endif
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
     if (!csrDgammaHostCurrent) {
       if (!gpu_copy_csbend_csr_dgamma(dGamma, nBins))
         bombElegant("unable to copy CUDA CSR dGamma for CSR_LAST_WAKE state", NULL);
@@ -4186,7 +4234,7 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
       Msection = Me1 = Me2 = NULL;
     }
   }
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
   else if (n_partMoreThanOne && !csbend->csrBlock &&
            skipGpuCsrDriftPrep &&
            csrDriftStupakovOnlyStateConsumerFollows(eptr)) {
@@ -4386,6 +4434,34 @@ long binParticleCoordinate(double **hist, long *maxBins,
   return nBinned;
 }
 
+#if defined(HAVE_GPU) && USE_MPI
+/* binParticleCoordinate() after its range, for a rank whose device found the range and made its
+ * find_global_min_max() call and then couldn't bin: the range must not be found (and reduced over
+ * the ranks) a second time.  Same arithmetic as prepareParticleCoordinateHistogram()'s tail and
+ * binParticleCoordinate()'s loop. */
+static long binParticleCoordinateInRange(double **hist, long *maxBins, double lower, double binSize,
+                                         long bins, double **particleCoord, long nParticles,
+                                         long coordinateIndex) {
+  long iBin, iParticle, nBinned = 0;
+
+  if (bins > *maxBins &&
+      !(*hist = SDDS_Realloc(*hist, sizeof(**hist) * (*maxBins = bins))))
+    bombElegant("Memory allocation failure (binParticleCoordinateInRange)", NULL);
+  for (iBin = 0; iBin < bins; iBin++)
+    (*hist)[iBin] = 0;
+  if (isSlave || !distributedBeam) {
+    for (iParticle = 0; iParticle < nParticles; iParticle++) {
+      iBin = (particleCoord[iParticle][coordinateIndex] - lower) / binSize;
+      if (iBin < 0 || iBin > (bins - 1))
+        continue;
+      (*hist)[iBin] += 1;
+      nBinned++;
+    }
+  }
+  return nBinned;
+}
+#endif
+
 #if USE_MPI
 long binParticleCoordinate_s(double **hist, long *maxBins,
                              double *lower, double *upper, double *binSize, long *bins,
@@ -4485,7 +4561,7 @@ long track_through_driftCSR(double **part, int64_t np, CSRDRIFT *csrDrift,
 #if USE_MPI
   long np_total = 1, np_tmp = np, binned_total;
 #endif
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
   long useGpuResident = csrGpuDriftResident;
 #endif
 
@@ -4505,6 +4581,14 @@ long track_through_driftCSR(double **part, int64_t np, CSRDRIFT *csrDrift,
     startGpuTimer();
     iPart = gpu_track_through_driftCSR(np, csrDrift, Po, accepted, zStart, revolutionLength, charge, rootname);
 #  ifdef GPU_VERIFY
+#    if USE_MPI
+    if (distributedBeam) {
+      /* a second run would repeat the routine's collective calls on this rank alone; the device's
+       * steps were checked where they ran, and the comparison with CPU Pelegant checks the rest */
+      wholeElementCheck = 0;
+      forceParticlesToCpu("verify: CSRDRIFT tracked on the device under MPI");
+    }
+#    endif
     if (wholeElementCheck) {
       startCpuTimer();
       memcpy(&csrWake, &initCsrWake, sizeof(CSR_LAST_WAKE));
@@ -4531,12 +4615,16 @@ long track_through_driftCSR(double **part, int64_t np, CSRDRIFT *csrDrift,
   if (np_total <= 1 || !csrWake.valid || !(csrDrift->csr || csrDrift->LSCBins)) {
     if (isSlave || !distributedBeam) {
 #endif
+#if defined(HAVE_GPU)
+    if (csrGpuDriftResident) {
+      /* Only a device rank of gpu-Pelegant comes here, for the particle count above (elegant sends
+       * only a drift with a wake to apply); the drift stays on the device */
+      gpu_csr_drift_plain(np, csrDrift->linearOptics, csrDrift->length);
+      return np;
+    }
+#endif
     if (csrDrift->linearOptics) {
       int64_t i;
-#if defined(HAVE_GPU) && !USE_MPI
-      if (csrGpuDriftResident) /* not reached: a drift with no wake to apply is not sent here */
-        forceParticlesToCpu("CSRDRIFT with no wake to apply");
-#endif
       for (i = 0; i < np; i++) {
         part[i][0] += csrDrift->length * part[i][1];
         part[i][2] += csrDrift->length * part[i][3];
@@ -4679,7 +4767,7 @@ for (iKick = 0; iKick < nKicks; iKick++) {
   ctmax = -DBL_MAX;
 
   /* propagate particles forward, converting s to c*t=s/beta */
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
   if (useGpuResident && !gpu_csr_drift_advance(np, dz, Po, csrDrift->linearOptics, 1)) {
     forceParticlesToCpu("CSRDRIFT resident advance fallback");
     useGpuResident = 0;
@@ -4774,7 +4862,7 @@ for (iKick = 0; iKick < nKicks; iKick++) {
   dzFirst = 0;
 
   /* apply kick to each particle and convert back to normal coordinates */
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
   if (useGpuResident) {
     long gpuBinned = 0;
     if (csrWake.dGamma)
@@ -4837,7 +4925,7 @@ for (iKick = 0; iKick < nKicks; iKick++) {
 }
 /* do final drift of dz0/2 */
 dz = dz0 / 2;
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
 if (useGpuResident && !gpu_csr_drift_advance(np, dz, Po, csrDrift->linearOptics, 0)) {
   forceParticlesToCpu("CSRDRIFT resident final drift fallback");
   useGpuResident = 0;
@@ -4871,7 +4959,7 @@ if (csrWake.dGamma) {
   }
 }
 
-#if defined(HAVE_GPU) && defined(GPU_VERIFY) && !USE_MPI
+#if defined(HAVE_GPU) && defined(GPU_VERIFY)
 if (useGpuResident)
   /* a verify build compares the host rows with the device's after the next step, and this element
    * was not run a second time on the host, so bring the host rows up to the device's */
@@ -5169,7 +5257,7 @@ long track_through_driftCSR_Stupakov(double **part, int64_t np, CSRDRIFT *csrDri
   int64_t np_total = 1;
   double *buffer;
 #endif
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
   /* the beam is on the CUDA device and the loops over particles run there */
   long useGpuResident = csrGpuDriftResident && !csrDrift->LSCBins;
 
@@ -5187,7 +5275,7 @@ long track_through_driftCSR_Stupakov(double **part, int64_t np, CSRDRIFT *csrDri
     length += (dzFirst = zStart - csrWake.zLast);
     /* propagate beam back so we can tranverse the missing length including CSR
      */
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
     if (useGpuResident && !gpu_csr_drift_advance(np, -dzFirst, Po, csrDrift->linearOptics, 0)) {
       forceParticlesToCpu("CSRDRIFT resident first drift fallback");
       useGpuResident = 0;
@@ -5245,7 +5333,7 @@ long track_through_driftCSR_Stupakov(double **part, int64_t np, CSRDRIFT *csrDri
     x = zTravel / csrWake.rho;
     dsMax = csrWake.rho / 24 * pow(csrWake.bendingAngle, 3) * (csrWake.bendingAngle + 4 * x) / (csrWake.bendingAngle + x);
     /* propagate particles forward, converting s to c*t=s/beta */
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
     if (useGpuResident && !gpu_csr_drift_advance(np, dz, Po, csrDrift->linearOptics, 1)) {
       forceParticlesToCpu("CSRDRIFT resident advance fallback");
       useGpuResident = 0;
@@ -5267,16 +5355,16 @@ long track_through_driftCSR_Stupakov(double **part, int64_t np, CSRDRIFT *csrDri
     }
     /* bin the particle distribution */
     ctLower = ctUpper = dct = 0;
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
     nBinned = -1;
     if (useGpuResident) {
       double gpuCtLower = 0, gpuCtUpper = 0, gpuDct = 0;
-      long gpuNBins = nBins;
+      long gpuNBins = nBins, prepared;
       /* the number of bins is the wake's, so the arrays sized for it above are large enough */
-      if (gpu_prepare_csbend_csr_histogram_device(
-            &gpuCtLower, &gpuCtUpper, &gpuDct, &gpuNBins,
-            csrWake.binRangeFactor < 1.1 ? 1.1 : csrWake.binRangeFactor, np, Po) >= 0 &&
-          gpuNBins == nBins)
+      prepared = gpu_prepare_csbend_csr_histogram_device(
+        &gpuCtLower, &gpuCtUpper, &gpuDct, &gpuNBins,
+        csrWake.binRangeFactor < 1.1 ? 1.1 : csrWake.binRangeFactor, np, Po);
+      if (prepared >= 0 && gpuNBins == nBins)
         nBinned = gpu_compute_csbend_csr_histogram_device(ctHist, np, gpuNBins, gpuCtLower, gpuDct);
       if (nBinned >= 0) {
         ctLower = gpuCtLower;
@@ -5285,6 +5373,17 @@ long track_through_driftCSR_Stupakov(double **part, int64_t np, CSRDRIFT *csrDri
       } else {
         forceParticlesToCpu("CSRDRIFT resident histogram fallback");
         useGpuResident = 0;
+#  if USE_MPI
+        if (distributedBeam && prepared >= 0) {
+          /* the device's range is over all ranks (find_global_min_max()): bin on the host in it
+           * rather than finding it a second time */
+          ctLower = gpuCtLower;
+          ctUpper = gpuCtUpper;
+          dct = gpuDct;
+          nBins = gpuNBins;
+          nBinned = binParticleCoordinateInRange(&ctHist, &maxBins, ctLower, dct, nBins, part, np, 4);
+        }
+#  endif
       }
     }
     if (nBinned < 0)
@@ -5461,7 +5560,7 @@ long track_through_driftCSR_Stupakov(double **part, int64_t np, CSRDRIFT *csrDri
     }
 
     /* apply kick to each particle and convert back to normal coordinates */
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
     if (useGpuResident) {
       /* a particle outside the bins gets a message from the loop below, so that loop runs then */
       if (gpu_csr_drift_count_in_range(np, ctLower, dct, nBins) != np ||
@@ -5556,7 +5655,7 @@ long track_through_driftCSR_Stupakov(double **part, int64_t np, CSRDRIFT *csrDri
 
   /* do final drift of dz0/2 */
   dz = dz0 / 2;
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
   if (useGpuResident && !gpu_csr_drift_advance(np, dz, Po, csrDrift->linearOptics, 0)) {
     forceParticlesToCpu("CSRDRIFT resident final drift fallback");
     useGpuResident = 0;
@@ -5577,7 +5676,7 @@ long track_through_driftCSR_Stupakov(double **part, int64_t np, CSRDRIFT *csrDri
   if (csrDrift->LSCBins > 0)
     addLSCKick(part, np, &lscKick, Po, charge, dz, 0.0);
 
-#if defined(HAVE_GPU) && defined(GPU_VERIFY) && !USE_MPI
+#if defined(HAVE_GPU) && defined(GPU_VERIFY)
   if (useGpuResident)
     /* a verify build compares the host rows with the device's after the next step, and this element
      * was not run a second time on the host, so bring the host rows up to the device's */

@@ -17,7 +17,7 @@
 #include "mdb.h"
 #include "track.h"
 #include "momentumAperture.h"
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
 #  include "gpu_base.h"
 #  include "gpu_search.h"
 #  include "gpu_tune.h"
@@ -38,7 +38,7 @@ long multiparticleLocalMomentumAcceptance(RUN *run, VARY *control, ERRORVAL *err
 
 #define MOMENTUM_APERTURE_TRACKING_FLAGS LOSS_COORDINATES_NEEDED
 
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
 typedef struct BATCHED_MOMENTUM_TASK {
   ELEMENT_LIST *element;
   long elementIndex;
@@ -176,7 +176,78 @@ static void momentumOffsetFunction(double **coord, int64_t np, long pass, double
 static long nElements;
 static ELEMENT_LIST **elementArray = NULL;
 
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
+/* The batched searches' jobs.  Serial elegant searches every element of elementArray on both sides.
+ * gpu-Pelegant's batched searches take the jobs doMomentumApertureSearch()'s loop gives a rank, from
+ * momentumJobsOfThisRank(): elementArray is then that rank's elements, and momentumJobSides the sides
+ * it searches of each (bit 0 negative, bit 1 positive).  momentumAllSides is the search's size for the
+ * thresholds, 2 * nElem, as in serial, so that every rank batches what gpu-elegant batches. */
+static const unsigned char *momentumJobSides = NULL;
+static long momentumAllSides = 0;
+
+static long momentumJobIsMine(long ie, long side) {
+  return !momentumJobSides || ((momentumJobSides[ie] >> side) & 1);
+}
+
+/* This rank's jobs for the batched searches: task sides and output rows */
+static void momentumJobsMine(long nElem, long *sides, long *rows) {
+  long ie, side;
+
+  *sides = *rows = 0;
+  for (ie = 0; ie < nElem; ie++)
+    for (side = 0; side < 2; side++)
+      if (momentumJobIsMine(ie, side)) {
+        (*sides)++;
+        if (output_mode == 1 || side == 0)
+          (*rows)++;
+      }
+}
+#endif
+
+#if defined(HAVE_GPU) && USE_MPI
+/* The elements doMomentumApertureSearch()'s loop searches on this rank, in its order, with the sides it
+ * searches of each.  With output_mode=0 the elements are dealt out and a rank's own elements count
+ * toward process_elements, so each rank takes up to process_elements of its own (CPU Pelegant searches
+ * up to n_processors times as many elements as elegant: see elegant-CPU-bugs-and-fixes.md); with
+ * output_mode=1 the element sides are dealt out and every element counts. */
+static long momentumJobsOfThisRank(ELEMENT_LIST *elem0, ELEMENT_LIST ***element, unsigned char **sides) {
+  ELEMENT_LIST *elem;
+  long processElements = process_elements, jobCounter = -1, n = 0, side;
+  unsigned char mask;
+
+  *element = NULL;
+  *sides = NULL;
+  for (elem = elem0; elem && processElements > 0; elem = elem->succ) {
+    if ((include_name_pattern && !wild_match(elem->name, include_name_pattern)) ||
+        (include_type_pattern && !wild_match(entity_name[elem->type], include_type_pattern)))
+      continue;
+    if (elem->end_pos > s_end)
+      break;
+    mask = 0;
+    if (output_mode == 0) {
+      jobCounter++;
+      if (myid != jobCounter % n_processors)
+        continue;
+      mask = 3;
+    } else
+      for (side = 0; side < 2; side++) {
+        jobCounter++;
+        if (myid == jobCounter % n_processors)
+          mask |= 1 << side;
+      }
+    if (mask) {
+      *element = SDDS_Realloc(*element, sizeof(**element) * (n + 1));
+      *sides = SDDS_Realloc(*sides, sizeof(**sides) * (n + 1));
+      (*element)[n] = elem;
+      (*sides)[n++] = mask;
+    }
+    processElements--;
+  }
+  return n;
+}
+#endif
+
+#if defined(HAVE_GPU)
 static long doMomentumApertureSearchBatched(
   RUN *run, VARY *control, LINE_LIST *beamline, double *startingCoord,
   ELEMENT_LIST *elem0, long nElem,
@@ -193,7 +264,7 @@ static long doMomentumApertureSearchBatched(
   unsigned char *seen = NULL, *candidateSurvived = NULL;
   ELEMENT_LIST **targetElement = NULL;
   long tasks, itask, ie, side, split, total, id, ip, nLeft;
-  long initialParticles = 0, outputRow, maxInitialPerTask = 0;
+  long initialParticles = 0, outputRow, maxInitialPerTask = 0, mySides, myRows, nextRow;
   long suppressed, mismatch = 0;
   double pCentral, start, limit, interval, delta;
 
@@ -201,8 +272,12 @@ static long doMomentumApertureSearchBatched(
    * it are faster on the scalar search than here, where every candidate of a
    * split is tracked for every turn. */
   if (!fiducialize || forbid_resonance_crossing || allow_watch_file_output ||
-      output_mode > 1 || nElem <= 0 || split_step_divisor <= 0 ||
-      !gpu_batched_search_tracking_enabled(2 * nElem) ||
+      output_mode > 1 || nElem <= 0 || split_step_divisor <= 0)
+    return -1;
+  /* the thresholds take the whole search, as in serial; a rank with no job leaves it to the CPU's loop,
+   * which has nothing to do there either */
+  momentumJobsMine(nElem, &mySides, &myRows);
+  if (!mySides || !gpu_batched_search_tracking_enabled(momentumAllSides) ||
       !gpu_batched_search_beamline_supported(beamline))
     return -1;
   for (side = 0; side < 2; side++) {
@@ -216,26 +291,27 @@ static long doMomentumApertureSearchBatched(
     if (count > maxInitialPerTask)
       maxInitialPerTask = count;
   }
-  initialParticles = 2 * nElem * maxInitialPerTask;
+  initialParticles = momentumAllSides * maxInitialPerTask;
   if (!gpu_batched_search_tracking_enabled(initialParticles))
     return -1;
 
-  tasks = 2 * nElem;
+  tasks = mySides;
   task = (BATCHED_MOMENTUM_TASK *)calloc((size_t)tasks, sizeof(*task));
   targetElement = (ELEMENT_LIST **)calloc((size_t)nElem,
                                            sizeof(*targetElement));
   if (!task || !targetElement)
     bombElegant("memory allocation failure (batched momentum tasks)", NULL);
-  for (ie = 0; ie < nElem; ie++) {
+  for (ie = itask = nextRow = 0; ie < nElem; ie++) {
     ELEMENT_LIST *element = elementArray[ie];
-    long row = output_mode == 0 ? ie : 2 * ie;
     targetElement[ie] = element->succ ? element->succ : elem0;
     for (side = 0; side < 2; side++) {
-      itask = 2 * ie + side;
+      if (!momentumJobIsMine(ie, side))
+        continue;
       task[itask].element = element;
       task[itask].elementIndex = ie;
       task[itask].side = side;
-      task[itask].row = output_mode == 0 ? row : row + side;
+      /* output_mode=0: an element's two sides share its row */
+      task[itask].row = output_mode == 0 ? nextRow : nextRow++;
       task[itask].slot = output_mode == 0 ? side : 0;
       task[itask].interval = side == 0 ? -delta_step_size : delta_step_size;
       task[itask].deltaLost = (side == 0 ? -1 : 1) * DBL_MAX / 2;
@@ -246,9 +322,12 @@ static long doMomentumApertureSearchBatched(
       ElementOccurence[task[itask].row] = element->occurence;
       sStart[task[itask].row] = element->end_pos;
       lostOnPass[task[itask].slot][task[itask].row] = -1;
+      itask++;
     }
+    if (output_mode == 0 && momentumJobIsMine(ie, 0))
+      nextRow++;
   }
-  outputRow = (output_mode == 0 ? nElem : 2 * nElem) - 1;
+  outputRow = myRows - 1;
 
   if (verbosity > 0) {
     printf("Batched momentum aperture search: %ld locations, %ld task sides\n",
@@ -544,8 +623,11 @@ static long doMomentumApertureSearchBatched(
 }
 #endif
 
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
 #include "gpu/momentum_search.h"
+#endif
+/* The output_mode=2 grid search: Pelegant has its own, multiparticleLocalMomentumAcceptance() */
+#if defined(HAVE_GPU) && !USE_MPI
 
 static int64_t trackMomentumGridCandidatesOnCpu(
   RUN *run, VARY *control, LINE_LIST *beamline, double *startingCoord,
@@ -1442,22 +1524,39 @@ long doMomentumApertureSearch(
   verbosity = 0;
 #endif
 
-#if defined(HAVE_GPU) && !USE_MPI
-  outputRow = doMomentumApertureSearchIndependent(
-    run, control, beamline, startingCoord, elem0, nElem,
-    lostOnPass, loserFound, survivorFound, deltaSurvived,
-    xTuneSurvived, yTuneSurvived, xLost, yLost, deltaWhenLost, sLost,
-    sStart, ElementName, ElementType, ElementOccurence, direction);
-  if (outputRow >= 0)
-    goto momentumSearchComplete;
-  outputRow = doMomentumApertureSearchBatched(
-    run, control, beamline, startingCoord, elem0, nElem,
-    lostOnPass, loserFound, survivorFound, deltaSurvived,
-    xTuneSurvived, yTuneSurvived, xLost, yLost, deltaWhenLost, sLost,
-    sStart, ElementName, ElementType, ElementOccurence, direction);
-  if (outputRow >= 0)
-    goto momentumSearchComplete;
-  outputRow = -1;
+#if defined(HAVE_GPU)
+  {
+    long nMine = nElem;
+#  if USE_MPI
+    ELEMENT_LIST **allElements = elementArray, **myElements = NULL;
+    unsigned char *mySides = NULL;
+    /* each rank's jobs, as the loop below deals them out */
+    nMine = momentumJobsOfThisRank(elem0, &myElements, &mySides);
+    elementArray = myElements;
+    momentumJobSides = mySides;
+#  endif
+    momentumAllSides = 2 * nElem;
+    outputRow = doMomentumApertureSearchIndependent(
+      run, control, beamline, startingCoord, elem0, nMine,
+      lostOnPass, loserFound, survivorFound, deltaSurvived,
+      xTuneSurvived, yTuneSurvived, xLost, yLost, deltaWhenLost, sLost,
+      sStart, ElementName, ElementType, ElementOccurence, direction);
+    if (outputRow < 0)
+      outputRow = doMomentumApertureSearchBatched(
+        run, control, beamline, startingCoord, elem0, nMine,
+        lostOnPass, loserFound, survivorFound, deltaSurvived,
+        xTuneSurvived, yTuneSurvived, xLost, yLost, deltaWhenLost, sLost,
+        sStart, ElementName, ElementType, ElementOccurence, direction);
+#  if USE_MPI
+    elementArray = allElements;
+    momentumJobSides = NULL;
+    free(myElements);
+    free(mySides);
+#  endif
+    if (outputRow >= 0)
+      goto momentumSearchComplete;
+    outputRow = -1;
+  }
 #endif
 
   while (elem && processElements > 0) {
@@ -1705,7 +1804,7 @@ long doMomentumApertureSearch(
     elem = elem->succ;
   }
 
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
 momentumSearchComplete:
 #endif
   outputRow++;

@@ -32,7 +32,7 @@
 #include "chromDefs.h"
 #include "fftpackC.h"
 #include "twiss.h"
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
 #  include "gpu/gpu_tune.h"
 #endif
 #include <stddef.h>
@@ -4263,7 +4263,7 @@ static long computeTunesFromHistory(double *tune, double *amp,
   return 1;
 }
 
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
 /* One tracking call for all turns of a batched tune history, which records the coordinates at the
  * start of each pass, on the device while the beam is there.  Its passes are numbered as the
  * per-turn calls number them. */
@@ -4381,7 +4381,7 @@ long computeTunesFromTrackingBatch(double *tune, double *amp, VMATRIX *M,
 
     for (row = 0; row < nRows; row++)
       inCall[(long)rows[row][particleIDIndex] - 1] = 1;
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
     if (!(flags & CTFT_USE_MATRIX) && nPeriods == 1 && !trackingWedgeFunctionsActive()) {
       tuneHistory = history;
       tuneHistorySeen = seen;
@@ -4462,7 +4462,7 @@ long computeTunesFromTrackingBatch(double *tune, double *amp, VMATRIX *M,
   };
 
   programTracked = 0;
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
   /* The fused program tracks the whole batch on the device, one kernel launch a turn.  Its
    * histories are used only if the CPU, tracking some of the particles itself, gets the same bits
    * (or, with ELEGANT_GPU_TUNE_HISTORY_TOLERANCE set, histories within that): otherwise the CPU
@@ -4609,7 +4609,7 @@ long computeTunesFromTrackingBatch(double *tune, double *amp, VMATRIX *M,
     /* one thread unless the run asked for more: see gpu_batched_tune_analysis_threads() */
     unsigned long workerCount = 1;
 
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
     workerCount = (unsigned long)gpu_batched_tune_analysis_threads();
 #endif
     if ((long)workerCount > particles)

@@ -1864,14 +1864,27 @@ __device__ __forceinline__ int gpuKickMapTrackParticle(
       return 0;
     }
     if (map->undulator) {
-      double dp1 = gpuAddRn(1.0, dp);
-      double scale = gpuDivRn(map->kickScale, gpuMulRn(dp1, dp1));
-      kickXp = gpuMulRn(dxp, scale);
-      kickYp = gpuMulRn(dyp, scale);
+      /* trackUndulatorKickMap(): H = pRef*(1 + delta)/eomc;
+       * xp += dxpFactor*sqr(fieldFactor/H)[/nKicks]*kickSign, in that order */
+      double H = gpuDivRn(gpuMulRn(map->pRef, gpuAddRn(1.0, dp)), map->eomc);
+      double ratio = gpuDivRn(map->fieldFactor, H);
+      double ratio2 = gpuMulRn(ratio, ratio);
+      kickXp = gpuMulRn(dxp, ratio2);
+      kickYp = gpuMulRn(dyp, ratio2);
+      if (!map->singlePeriodMap) {
+        kickXp = gpuDivRn(kickXp, (double)map->nKicks);
+        kickYp = gpuDivRn(kickYp, (double)map->nKicks);
+      }
+      kickXp = gpuMulRn(kickXp, map->kickSign);
+      kickYp = gpuMulRn(kickYp, map->kickSign);
       xp = gpuAddRn(xp, kickXp);
       yp = gpuAddRn(yp, kickYp);
     } else {
-      double scale = gpuDivRn(map->kickScale, gpuAddRn(1.0, dp));
+      /* trackKickMap(): dxp *= factor/((1 + delta)*kickSign*nKicks) */
+      double scale = gpuDivRn(
+        map->factor,
+        gpuMulRn(gpuMulRn(gpuAddRn(1.0, dp), map->kickSign),
+                 (double)map->nKicks));
       kickXp = gpuMulRn(dxp, scale);
       kickYp = gpuMulRn(dyp, scale);
       xp = gpuAddRn(xp, kickXp);
@@ -1895,7 +1908,8 @@ __device__ __forceinline__ int gpuKickMapTrackParticle(
       double beta0 = p / sqrt(p * p + 1);
       double pathFactor = sqrt(1 + xp * xp + yp * yp);
 
-      dp -= map->radCoef * deltaFactor * deltaFactor * F2 *
+      /* trackKickMap(): radCoef*sqr(deltaFactor)*F2*length*sqrt(...) */
+      dp -= map->radCoef * (deltaFactor * deltaFactor) * F2 *
             map->length * pathFactor;
       p = map->pRef * (1 + dp);
       xp *= deltaFactor / (1 + dp);
@@ -2797,8 +2811,9 @@ __device__ int gpuMultipoleTrackParticleData(
               (normalizedDeltaQy / drift + ykick / drift);
           double dsFactor = sqrt(1 + xp * xp + yp * yp);
 
+          /* integrate_kick_multipole_ordn(): dsFactor *= drift*kickFrac[step] */
           if (Radiation)
-            dp -= data->radCoef * deltaFactor * F2 * (dsFactor * drift * kickFrac[step]);
+            dp -= data->radCoef * deltaFactor * F2 * (dsFactor * (drift * kickFrac[step]));
           if (isrDraws) {
             dp -= data->isrCoef * deltaFactor * pow(F2, 0.75) *
                   sqrt(dsFactor * drift / (nSubsteps - 1)) * *isrDraws;
@@ -14770,7 +14785,7 @@ extern "C" int gpuCudaCombinedWakeTrack(
       return status;
   }
   if (hostVoltage) {
-    if (wake->mode == GPU_COMBINED_WAKE_MODE_IMPEDANCE && hostBins < wake->bins) {
+    if (hostBins < wake->bins) {
       std::free(hostHistogram);
       std::free(hostVoltageValues);
       hostHistogram = static_cast<double *>(std::malloc(3 * wake->bins * sizeof(*hostHistogram)));
@@ -14906,7 +14921,9 @@ extern "C" int gpuCudaCombinedWakeTrack(
         gpuCombinedWakeScratch.driverFirstBin);
     cudaStatus = cudaGetLastError();
   }
-  if (cudaStatus == cudaSuccess &&
+  /* A time-domain wake that gives hostVoltage (gpu-Pelegant's CWAKE, whose histograms are summed over the
+   * MPI ranks there) takes the host's voltages, as an impedance does */
+  if (cudaStatus == cudaSuccess && !hostVoltage &&
       wake->mode == GPU_COMBINED_WAKE_MODE_TIME && !useTimeFft) {
     channelGrid = dim3(binBlocks, GPU_COMBINED_WAKE_CHANNELS, 1);
     gpuCombinedWakeConvolutionKernel<<<channelGrid, threads>>>(
@@ -14915,7 +14932,7 @@ extern "C" int gpuCudaCombinedWakeTrack(
       gpuCombinedWakeScratch.table, *wake,
       gpuCombinedWakeScratch.tableCapacity);
     cudaStatus = cudaGetLastError();
-  } else if (cudaStatus == cudaSuccess &&
+  } else if (cudaStatus == cudaSuccess && !hostVoltage &&
              wake->mode == GPU_COMBINED_WAKE_MODE_TIME) {
     int driverNeeded[3] = {0, 0, 0};
     int frequencyBlocks = static_cast<int>(
@@ -14971,7 +14988,7 @@ extern "C" int gpuCudaCombinedWakeTrack(
       cudaStatus = cudaGetLastError();
     }
   } else if (cudaStatus == cudaSuccess && hostVoltage) {
-    /* impedance mode with the host's voltages */
+    /* the host's voltages (impedance mode, or a time-domain wake that asks for them) */
     cudaStatus = cudaMemcpy(hostHistogram, gpuCombinedWakeScratch.histogram,
                             3 * wake->bins * sizeof(*hostHistogram),
                             cudaMemcpyDeviceToHost);
@@ -21154,6 +21171,119 @@ extern "C" int gpuCudaBeamSums2(void *coord, long nParticles, int stride,
   *result = hostResult[0];
   *centeredResult = hostResult[1];
   return static_cast<int>(cudaSuccess);
+}
+
+/* gpuCudaBeamSums2() in two passes, for gpu-Pelegant with a distributed beam: each rank sums its own
+ * particles, and the products are taken about the whole beam's centroid, which an MPI reduction gives only
+ * after the first pass.  The first pass leaves the particle times in the scratch for the second, which
+ * takes the centroid given.  Same scratch and kernels as gpuCudaBeamSums2(). */
+static int gpuBeamSumsBlocks(long nParticles) {
+  int blocks = static_cast<int>((nParticles + GPU_REDUCTION_THREADS - 1) /
+                                GPU_REDUCTION_THREADS);
+  if (blocks > GPU_BEAM_SUM_BLOCKS)
+    blocks = GPU_BEAM_SUM_BLOCKS;
+  if (blocks < 1)
+    blocks = 1;
+  return blocks;
+}
+
+static int gpuBeamSumsTimedStart(cudaEvent_t *start, cudaEvent_t *stop,
+                                 int *timed, float *milliseconds) {
+  int status;
+
+  *timed = gpuDetailedKernelTimingEnabled();
+  if (milliseconds)
+    *milliseconds = 0;
+  if (!*timed)
+    return static_cast<int>(cudaSuccess);
+  status = getCachedTimingEvents(start, stop);
+  if (status != static_cast<int>(cudaSuccess))
+    return status;
+  return static_cast<int>(cudaEventRecord(*start, 0));
+}
+
+extern "C" int gpuCudaBeamSumsFirstPass(void *coord, long nParticles, int stride,
+                                        double pCentral, double cMks,
+                                        GPU_BEAM_SUM_DATA *result,
+                                        void *deviceScratch,
+                                        float *milliseconds) {
+  static cudaEvent_t start = NULL, stop = NULL;
+  GPU_BEAM_SUM_DATA *deviceResult, *partial;
+  double *deviceCentroid, *deviceTime;
+  cudaError_t cudaStatus;
+  char *scratch = static_cast<char *>(deviceScratch);
+  int blocks, status, timed;
+
+  if (!coord || !result || !deviceScratch || nParticles <= 0)
+    return static_cast<int>(cudaErrorInvalidValue);
+  std::memset(result, 0, sizeof(*result));
+  blocks = gpuBeamSumsBlocks(nParticles);
+  deviceResult = reinterpret_cast<GPU_BEAM_SUM_DATA *>(scratch);
+  partial = deviceResult + 2;
+  deviceCentroid = reinterpret_cast<double *>(partial + 2 * GPU_BEAM_SUM_BLOCKS);
+  deviceTime = deviceCentroid + 7;
+
+  status = gpuBeamSumsTimedStart(&start, &stop, &timed, milliseconds);
+  if (status != static_cast<int>(cudaSuccess))
+    return status;
+  gpuBeamStatisticsPartialKernel<<<blocks, GPU_BEAM_OUTPUT_THREADS>>>(
+    static_cast<double *>(coord), nParticles, stride, pCentral, cMks,
+    partial, deviceTime);
+  gpuBeamStatisticsFinalizeKernel<<<1, GPU_REDUCTION_THREADS>>>(
+    partial, blocks, deviceResult, deviceCentroid);
+  status = timed ? finishTimedKernel(start, stop, milliseconds) :
+                   static_cast<int>(cudaGetLastError());
+  if (status != static_cast<int>(cudaSuccess))
+    return status;
+  cudaStatus = cudaMemcpy(result, deviceResult, sizeof(*result),
+                          cudaMemcpyDeviceToHost);
+  return static_cast<int>(cudaStatus);
+}
+
+extern "C" int gpuCudaBeamSumsCenteredPass(void *coord, long nParticles, int stride,
+                                           double pCentral, double cMks,
+                                           const double *centroid,
+                                           unsigned int productMask,
+                                           GPU_BEAM_SUM_DATA *centeredResult,
+                                           void *deviceScratch,
+                                           float *milliseconds) {
+  static cudaEvent_t start = NULL, stop = NULL;
+  GPU_BEAM_SUM_DATA *deviceResult, *deviceCenteredResult, *partial, *centeredPartial;
+  double *deviceCentroid, *deviceTime;
+  cudaError_t cudaStatus;
+  char *scratch = static_cast<char *>(deviceScratch);
+  int blocks, status, timed;
+
+  if (!coord || !centroid || !centeredResult || !deviceScratch || nParticles <= 0)
+    return static_cast<int>(cudaErrorInvalidValue);
+  std::memset(centeredResult, 0, sizeof(*centeredResult));
+  blocks = gpuBeamSumsBlocks(nParticles);
+  deviceResult = reinterpret_cast<GPU_BEAM_SUM_DATA *>(scratch);
+  deviceCenteredResult = deviceResult + 1;
+  partial = deviceCenteredResult + 1;
+  centeredPartial = partial + GPU_BEAM_SUM_BLOCKS;
+  deviceCentroid = reinterpret_cast<double *>(centeredPartial + GPU_BEAM_SUM_BLOCKS);
+  deviceTime = deviceCentroid + 7;
+
+  cudaStatus = cudaMemcpy(deviceCentroid, centroid, sizeof(double) * 7,
+                          cudaMemcpyHostToDevice);
+  if (cudaStatus != cudaSuccess)
+    return static_cast<int>(cudaStatus);
+  status = gpuBeamSumsTimedStart(&start, &stop, &timed, milliseconds);
+  if (status != static_cast<int>(cudaSuccess))
+    return status;
+  gpuCenteredBeamSumsPartialKernel<<<blocks, GPU_BEAM_OUTPUT_THREADS>>>(
+    static_cast<double *>(coord), nParticles, stride, pCentral, cMks,
+    deviceCentroid, deviceTime, productMask, centeredPartial);
+  gpuCenteredBeamSumsFinalizeKernel<<<1, GPU_REDUCTION_THREADS>>>(
+    centeredPartial, blocks, deviceCenteredResult);
+  status = timed ? finishTimedKernel(start, stop, milliseconds) :
+                   static_cast<int>(cudaGetLastError());
+  if (status != static_cast<int>(cudaSuccess))
+    return status;
+  cudaStatus = cudaMemcpy(centeredResult, deviceCenteredResult,
+                          sizeof(*centeredResult), cudaMemcpyDeviceToHost);
+  return static_cast<int>(cudaStatus);
 }
 
 extern "C" int gpuCudaLscStatistics(void *coord, long nParticles, int stride,

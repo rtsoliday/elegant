@@ -1,0 +1,15 @@
+CHG: CHARGE,TOTAL=1.0e-9
+D: DRIF,L=0.5
+Q1: KQUAD,L=0.2,K1=0.8,N_KICKS=8
+C0: RCOL,X_MAX=2e-3,Y_MAX=2e-3
+DN0: CSRDRIFT,L=0.1,DZ=0.05,CSR=1
+BC: CSRCSBEND,L=0.4,ANGLE=0.04,N_SLICES=4,INTEGRATION_ORDER=4,BINS=600,SG_HALFWIDTH=1,SG_ORDER=1,CSR=1,OUTPUT_FILE="%s.csr",OUTPUT_LAST_WAKE_ONLY=1
+CD: CSRDRIFT,L=0.2,DZ=0.05,CSR=1
+BD: CSRCSBEND,L=0.4,ANGLE=-0.04,N_SLICES=4,INTEGRATION_ORDER=4,BINS=600,SG_HALFWIDTH=1,SG_ORDER=1,CSR=1
+CD2: CSRDRIFT,L=0.3,N_KICKS=3,CSR=1
+DL: CSRDRIFT,L=0.2,N_KICKS=1,CSR=0,LINEARIZE=1
+Q2: KQUAD,L=0.2,K1=-0.8,N_KICKS=8
+W1: WATCH,FILENAME="%s.w1",MODE="parameter"
+RF: RFCA,L=0.1,VOLT=1e6,FREQ=352e6,PHASE=90
+RING: LINE=(CHG,D,Q1,D,C0,DN0,BC,CD,D,BD,CD2,DL,Q2,W1,D,RF)
+! mpi-rank-loses-all-csr with the plain CSRDRIFT model: after the emptying RCOL each device rank's CSRDRIFT makes track_through_driftCSR()'s particle-count MPI_Allreduce and the kick's binned count over the workers (CD, CD2, and DN0 on the second pass), or only the count (DN0 on the first pass, DL with CSR=0), and the CSRCSBENDs make the range, binned-count and histogram sums. In serial elegant it is an ordinary loss of half the beam.

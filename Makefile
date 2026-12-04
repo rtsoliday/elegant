@@ -166,7 +166,25 @@ $(GPU_ARCH_CLEAN_TARGETS): clean-gpu-elegant-%:
 	$(MAKE) -C src HAVE_CUDA=1 CUDA_ARCH=$* GPU_ARCH_VARIANT=1 clean
 	$(MAKE) -C src HAVE_CUDA=1 GPU_VERIFY=1 CUDA_ARCH=$* GPU_ARCH_VARIANT=1 clean
 
-clean: $(GPU_ARCH_CLEAN_TARGETS)
+# The same for gpu-Pelegant (needs MPI): one per architecture in CUDA_ARCH_LIST,
+# installed as bin/$(OS)-$(ARCH)-gpu/gpu-Pelegant-<sm>.
+GPU_PELEGANT_ARCH_TARGETS = $(addprefix gpu-Pelegant-,$(CUDA_ARCH_LIST))
+GPU_PELEGANT_ARCH_CLEAN_TARGETS = $(addprefix clean-gpu-Pelegant-,$(CUDA_ARCH_LIST))
+.PHONY: gpu-Pelegant-all-sm $(GPU_PELEGANT_ARCH_TARGETS) $(GPU_PELEGANT_ARCH_CLEAN_TARGETS)
+gpu-Pelegant-all-sm: $(GPU_PELEGANT_ARCH_TARGETS)
+ifneq ($(MPI_AVAILABLE),)
+$(GPU_PELEGANT_ARCH_TARGETS): gpu-Pelegant-%: xraylib
+	$(MAKE) $(DEBUGOPTIONS) -C src -f Makefile.mpi HAVE_CUDA=1 NVCC="$(CUDA_AUTO_NVCC)" CUDA_ARCH=$* GPU_ARCH_VARIANT=1
+else
+$(GPU_PELEGANT_ARCH_TARGETS): gpu-Pelegant-%:
+	@echo "gpu-Pelegant-$* needs MPI (MPI_CC and MPI_CXX, or WIN_MPI), which this build doesn't have" >&2
+	@exit 1
+endif
+$(GPU_PELEGANT_ARCH_CLEAN_TARGETS): clean-gpu-Pelegant-%:
+	$(MAKE) -C src -f Makefile.mpi HAVE_CUDA=1 CUDA_ARCH=$* GPU_ARCH_VARIANT=1 clean
+	$(MAKE) -C src -f Makefile.mpi HAVE_CUDA=1 GPU_VERIFY=1 CUDA_ARCH=$* GPU_ARCH_VARIANT=1 clean
+
+clean: $(GPU_ARCH_CLEAN_TARGETS) $(GPU_PELEGANT_ARCH_CLEAN_TARGETS)
 	$(MAKE) -C physics clean
 	$(MAKE) -C xraylib clean
 	$(MAKE) -C src clean

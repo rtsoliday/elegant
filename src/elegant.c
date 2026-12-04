@@ -612,6 +612,10 @@ int main(int argc, char **argv)
   MPI_Comm_group(MPI_COMM_WORLD, &world_group);
   MPI_Group_excl(world_group, 1, ranks, &worker_group);
   MPI_Comm_create(MPI_COMM_WORLD, worker_group, &workers);
+#  if HAVE_GPU
+  /* each worker's default GPU is the next one of its own node */
+  gpu_mpi_set_node_local_rank();
+#  endif
 
   if (myid != 0) {
 #  ifdef MPI_DEBUG
@@ -2521,7 +2525,7 @@ void printFarewell(FILE *fp) {
   printf("  M. Borland, \"elegant: A Flexible SDDS-Compliant Code for Accelerator Simulation,\"\n");
   printf("  Advanced Photon Source LS-287, September 2000.\n");
   printf("  J. R. King, I. V. Pogorelov, M. Borland, R. Soliday, K. Amyx,\n");
-  printf("  \"Current status of the GPU-Accelerated version of elegant,\" Proc. IPAC15, 623 (2015).\n");
+  printf("  \"Current Status of the GPU-accelerated ELEGANT,\" Proc. IPAC15, 623-625 (2015).\n");
   printf("If you use a modified version, please indicate this in all publications.\n");
   printf("=====================================================================================\n");
 #else

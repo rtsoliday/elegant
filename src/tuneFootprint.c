@@ -16,7 +16,7 @@
 #include "mdb.h"
 #include "track.h"
 #include "tuneFootprint.h"
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
 #  include "gpu_tune.h"
 #endif
 
@@ -403,7 +403,7 @@ void setupTuneFootprintDataTypes() {
 
 static short tuneFootprintOn = 0;
 
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
 static long batchTuneFootprintDelta(RUN *run, double *referenceCoord,
                                     LINE_LIST *beamline, long turns,
                                     DELTA_TF_DATA *deltaTfData) {
@@ -411,7 +411,7 @@ static long batchTuneFootprintDelta(RUN *run, double *referenceCoord,
   double *firstTune, *secondTune, *firstAmplitude, *secondAmplitude;
   double *xAmplitude, *yAmplitude, *deltaOffset;
   long *firstValid, *secondValid;
-  long idelta, programBeamline = 0;
+  long idelta, programBeamline = 0, nBatch = ndelta, ib, *batchIndex;
   double ddelta;
 
   /* always_change_p0 rematches the central momentum to each particle, one at a time. A batch
@@ -420,6 +420,15 @@ static long batchTuneFootprintDelta(RUN *run, double *referenceCoord,
       separate_xy_for_delta || run->always_change_p0 ||
       !gpu_batched_tune_tracking_enabled(ndelta))
     return 0;
+#if USE_MPI
+  /* Each rank batches the energies the CPU's loop gives it, the master included (ndelta is a multiple
+   * of the ranks); the threshold above takes them all, as in serial */
+  for (idelta = nBatch = 0; idelta < ndelta; idelta++)
+    if (myid == idelta % n_processors)
+      nBatch++;
+  if (!nBatch)
+    return 1;
+#endif
   /* A beamline the fused program takes is batched as well.  The device's element-by-element
    * tracking is kept out of such a batch, as in a frequency map, so that what the program doesn't
    * track the CPU does. */
@@ -429,47 +438,58 @@ static long batchTuneFootprintDelta(RUN *run, double *referenceCoord,
     programBeamline = 1;
   }
   startingCoord = (double **)czarray_2d(
-    sizeof(**startingCoord), ndelta, totalPropertiesPerParticle);
+    sizeof(**startingCoord), nBatch, totalPropertiesPerParticle);
   endingCoord = (double **)czarray_2d(
-    sizeof(**endingCoord), ndelta, totalPropertiesPerParticle);
+    sizeof(**endingCoord), nBatch, totalPropertiesPerParticle);
   secondEndingCoord = compute_diffusion ?
-    (double **)czarray_2d(sizeof(**secondEndingCoord), ndelta,
+    (double **)czarray_2d(sizeof(**secondEndingCoord), nBatch,
                          totalPropertiesPerParticle) : NULL;
-  firstTune = (double *)calloc(2 * ndelta, sizeof(*firstTune));
+  firstTune = (double *)calloc(2 * nBatch, sizeof(*firstTune));
   secondTune = compute_diffusion ?
-    (double *)calloc(2 * ndelta, sizeof(*secondTune)) : NULL;
-  firstAmplitude = (double *)calloc(2 * ndelta, sizeof(*firstAmplitude));
+    (double *)calloc(2 * nBatch, sizeof(*secondTune)) : NULL;
+  firstAmplitude = (double *)calloc(2 * nBatch, sizeof(*firstAmplitude));
   secondAmplitude = compute_diffusion ?
-    (double *)calloc(2 * ndelta, sizeof(*secondAmplitude)) : NULL;
-  xAmplitude = (double *)calloc(ndelta, sizeof(*xAmplitude));
-  yAmplitude = (double *)calloc(ndelta, sizeof(*yAmplitude));
-  deltaOffset = (double *)calloc(ndelta, sizeof(*deltaOffset));
-  firstValid = (long *)calloc(ndelta, sizeof(*firstValid));
+    (double *)calloc(2 * nBatch, sizeof(*secondAmplitude)) : NULL;
+  xAmplitude = (double *)calloc(nBatch, sizeof(*xAmplitude));
+  yAmplitude = (double *)calloc(nBatch, sizeof(*yAmplitude));
+  deltaOffset = (double *)calloc(nBatch, sizeof(*deltaOffset));
+  firstValid = (long *)calloc(nBatch, sizeof(*firstValid));
   secondValid = compute_diffusion ?
-    (long *)calloc(ndelta, sizeof(*secondValid)) : NULL;
+    (long *)calloc(nBatch, sizeof(*secondValid)) : NULL;
   if (!startingCoord || !endingCoord || !firstTune || !firstAmplitude ||
       !xAmplitude || !yAmplitude || !deltaOffset || !firstValid ||
       (compute_diffusion &&
        (!secondEndingCoord || !secondTune || !secondAmplitude ||
         !secondValid)))
     bombElegant("memory allocation failure (batchTuneFootprintDelta)", NULL);
+  batchIndex = (long *)calloc(nBatch, sizeof(*batchIndex));
+  if (!batchIndex)
+    bombElegant("memory allocation failure (batchTuneFootprintDelta)", NULL);
+  for (idelta = ib = 0; idelta < ndelta; idelta++) {
+#if USE_MPI
+    if (myid != idelta % n_processors)
+      continue;
+#endif
+    batchIndex[ib++] = idelta;
+  }
 
   ddelta = ndelta > 1 ? (delta_max - delta_min) / (ndelta - 1) : 0;
-  for (idelta = 0; idelta < ndelta; idelta++) {
-    memcpy(startingCoord[idelta], referenceCoord,
+  for (ib = 0; ib < nBatch; ib++) {
+    idelta = batchIndex[ib];
+    memcpy(startingCoord[ib], referenceCoord,
            6 * sizeof(**startingCoord));
-    xAmplitude[idelta] = x_for_delta;
-    yAmplitude[idelta] = y_for_delta;
+    xAmplitude[ib] = x_for_delta;
+    yAmplitude[ib] = y_for_delta;
     if (!quadratic_spacing)
-      deltaOffset[idelta] = delta_min + idelta * ddelta;
+      deltaOffset[ib] = delta_min + idelta * ddelta;
     else if (idelta < (ndelta - 1.) / 2)
-      deltaOffset[idelta] =
+      deltaOffset[ib] =
         -((delta_max - delta_min) *
             sqrt(fabs((idelta - (ndelta - 1) / 2.) /
                       ((ndelta - 1) / 2.))) +
           delta_min);
     else
-      deltaOffset[idelta] =
+      deltaOffset[ib] =
         (delta_max - delta_min) *
           sqrt(fabs((idelta - (ndelta - 1) / 2.) /
                     ((ndelta - 1) / 2.))) +
@@ -479,25 +499,26 @@ static long batchTuneFootprintDelta(RUN *run, double *referenceCoord,
     gpu_batched_tune_tracking_set_cpu_only(1);
   computeTunesFromTrackingBatch(
     firstTune, firstAmplitude, beamline->matrix, beamline, run,
-    startingCoord, xAmplitude, yAmplitude, deltaOffset, ndelta, turns, 0,
+    startingCoord, xAmplitude, yAmplitude, deltaOffset, nBatch, turns, 0,
     endingCoord, firstValid, NULL, NULL, NULL, 1, 1,
     CTFT_INCLUDE_X | CTFT_INCLUDE_Y);
   if (compute_diffusion) {
-    memset(xAmplitude, 0, ndelta * sizeof(*xAmplitude));
-    memset(yAmplitude, 0, ndelta * sizeof(*yAmplitude));
-    memset(deltaOffset, 0, ndelta * sizeof(*deltaOffset));
+    memset(xAmplitude, 0, nBatch * sizeof(*xAmplitude));
+    memset(yAmplitude, 0, nBatch * sizeof(*yAmplitude));
+    memset(deltaOffset, 0, nBatch * sizeof(*deltaOffset));
     computeTunesFromTrackingBatch(
       secondTune, secondAmplitude, beamline->matrix, beamline, run,
-      endingCoord, xAmplitude, yAmplitude, deltaOffset, ndelta, turns, turns,
+      endingCoord, xAmplitude, yAmplitude, deltaOffset, nBatch, turns, turns,
       secondEndingCoord, secondValid, NULL, NULL, NULL, 1, 1,
       CTFT_INCLUDE_X | CTFT_INCLUDE_Y);
   }
   if (programBeamline)
     gpu_batched_tune_tracking_set_cpu_only(0);
 
-  for (idelta = 0; idelta < ndelta; idelta++) {
-    deltaTfData[idelta].idelta = idelta;
-    deltaTfData[idelta].delta = !quadratic_spacing ?
+  for (ib = 0; ib < nBatch; ib++) {
+    idelta = batchIndex[ib];
+    deltaTfData[ib].idelta = idelta;
+    deltaTfData[ib].delta = !quadratic_spacing ?
       delta_min + idelta * ddelta :
       (idelta < (ndelta - 1.) / 2 ?
         -((delta_max - delta_min) *
@@ -508,18 +529,18 @@ static long batchTuneFootprintDelta(RUN *run, double *referenceCoord,
             sqrt(fabs((idelta - (ndelta - 1) / 2.) /
                       ((ndelta - 1) / 2.))) +
           delta_min);
-    deltaTfData[idelta].used = 1;
-    if (!firstValid[idelta] ||
-        (compute_diffusion && !secondValid[idelta])) {
-      deltaTfData[idelta].nu[0] = deltaTfData[idelta].nu[1] = -2;
-      deltaTfData[idelta].diffusionRate = DBL_MAX;
+    deltaTfData[ib].used = 1;
+    if (!firstValid[ib] ||
+        (compute_diffusion && !secondValid[ib])) {
+      deltaTfData[ib].nu[0] = deltaTfData[ib].nu[1] = -2;
+      deltaTfData[ib].diffusionRate = DBL_MAX;
     } else {
-      deltaTfData[idelta].nu[0] = firstTune[2 * idelta];
-      deltaTfData[idelta].nu[1] = firstTune[2 * idelta + 1];
-      deltaTfData[idelta].diffusionRate = compute_diffusion ?
-        log10((sqr(secondTune[2 * idelta] - firstTune[2 * idelta]) +
-               sqr(secondTune[2 * idelta + 1] -
-                   firstTune[2 * idelta + 1])) /
+      deltaTfData[ib].nu[0] = firstTune[2 * ib];
+      deltaTfData[ib].nu[1] = firstTune[2 * ib + 1];
+      deltaTfData[ib].diffusionRate = compute_diffusion ?
+        log10((sqr(secondTune[2 * ib] - firstTune[2 * ib]) +
+               sqr(secondTune[2 * ib + 1] -
+                   firstTune[2 * ib + 1])) /
               turns) :
         -DBL_MAX;
     }
@@ -534,9 +555,10 @@ static long batchTuneFootprintDelta(RUN *run, double *referenceCoord,
   free(deltaOffset);
   free(firstValid);
   free(secondValid);
-  free_czarray_2d((void **)startingCoord, ndelta,
+  free(batchIndex);
+  free_czarray_2d((void **)startingCoord, nBatch,
                   totalPropertiesPerParticle);
-  free_czarray_2d((void **)endingCoord, ndelta,
+  free_czarray_2d((void **)endingCoord, nBatch,
                   totalPropertiesPerParticle);
   if (secondEndingCoord)
     free_czarray_2d((void **)secondEndingCoord, ndelta,
@@ -551,7 +573,7 @@ static long batchTuneFootprintXy(RUN *run, double *referenceCoord,
   double *firstTune, *secondTune, *firstAmplitude, *secondAmplitude;
   double *xAmplitude, *yAmplitude, *deltaOffset;
   long *firstValid, *secondValid;
-  long ix, iy, ip, points, programBeamline = 0;
+  long ix, iy, ip, points, programBeamline = 0, own;
   double dx = 0, dy = 0, x, y;
 
   points = nx * ny;
@@ -561,6 +583,13 @@ static long batchTuneFootprintXy(RUN *run, double *referenceCoord,
       run->always_change_p0 ||
       !gpu_batched_tune_tracking_enabled(points))
     return 0;
+#if USE_MPI
+  /* Each rank batches the points the CPU's loop gives it, the master included; the threshold above
+   * takes them all, as in serial */
+  points = points / n_processors + (myid < points % n_processors ? 1 : 0);
+  if (!points)
+    return 1;
+#endif
   if (!gpu_batched_tune_beamline_supported(beamline)) {
     if (!gpu_batched_tune_program_beamline(beamline, run))
       return 0;
@@ -609,7 +638,14 @@ static long batchTuneFootprintXy(RUN *run, double *referenceCoord,
             sqrt(fabs((ix - (nx - 1) / 2.) / ((nx - 1) / 2.))) +
           xmin) :
       xmin + ix * dx;
-    for (iy = 0; iy < ny; iy++, ip++) {
+    for (iy = 0; iy < ny; iy++, ip += own) {
+      own = 1;
+#if USE_MPI
+      if (myid != (ix * ny + iy) % n_processors) {
+        own = 0;
+        continue;
+      }
+#endif
       y = quadratic_spacing ?
         (ymax - ymin) * sqrt(iy / (ny - 1.)) + ymin :
         ymin + iy * dy;
@@ -649,7 +685,14 @@ static long batchTuneFootprintXy(RUN *run, double *referenceCoord,
             sqrt(fabs((ix - (nx - 1) / 2.) / ((nx - 1) / 2.))) +
           xmin) :
       xmin + ix * dx;
-    for (iy = 0; iy < ny; iy++, ip++) {
+    for (iy = 0; iy < ny; iy++, ip += own) {
+      own = 1;
+#if USE_MPI
+      if (myid != (ix * ny + iy) % n_processors) {
+        own = 0;
+        continue;
+      }
+#endif
       y = quadratic_spacing ?
         (ymax - ymin) * sqrt(iy / (ny - 1.)) + ymin :
         ymin + iy * dy;
@@ -882,7 +925,7 @@ long doTuneFootprint(
       ddelta = (delta_max - delta_min) / (ndelta - 1);
     else
       ddelta = 0;
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
     if (batchTuneFootprintDelta(run, referenceCoord, beamline, turns,
                                 deltaTfData)) {
       my_idelta = ndelta;
@@ -983,7 +1026,7 @@ long doTuneFootprint(
 #endif
     }
 
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
 deltaTuneTrackingDone:
 #endif
 #if USE_MPI
@@ -1075,7 +1118,7 @@ deltaTuneTrackingDone:
 #if USE_MPI
     oldPercentage = 0;
 #endif
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
     if (batchTuneFootprintXy(run, referenceCoord, beamline, turns,
                              xyTfData)) {
       my_ixy = nx * ny;
@@ -1158,7 +1201,7 @@ deltaTuneTrackingDone:
       }
     }
 
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
 xyTuneTrackingDone:
 #endif
 #if USE_MPI

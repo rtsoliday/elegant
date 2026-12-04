@@ -1,0 +1,12 @@
+! FODO rings of elements the batched tune and search programs take: RING0 for the tune searches and the aperture
+! search, RING with a bend for the momentum search, which then loses particles at the collimator.
+D: DRIF,L=0.4
+QF: KQUAD,L=0.2,K1=1.5,N_SLICES=4
+QD: KQUAD,L=0.2,K1=-1.5,N_SLICES=4
+SF: KSEXT,L=0.1,K2=5,N_SLICES=4
+BM: SBEN,L=0.3,ANGLE=0.1
+AP: RCOL,X_MAX=0.004,Y_MAX=0.004
+CELL: LINE=(D,QF,D,SF,BM,QD,D)
+RING: LINE=(AP,8*CELL)
+CELL0: LINE=(D,QF,D,SF,D,QD,D)
+RING0: LINE=(AP,8*CELL0)

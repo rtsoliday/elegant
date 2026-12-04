@@ -57,6 +57,9 @@ void track_through_frfmode(
 #endif
 #ifdef HAVE_GPU
   long gpuTracking = 0;
+#  if USE_MPI
+  long gpuOneBunch = 0;
+#  endif
 #endif
 
 #if DEBUG == 1 && USE_MPI == 1
@@ -89,6 +92,17 @@ void track_through_frfmode(
     return;
 
 #ifdef HAVE_GPU
+#  if USE_MPI
+  /* Every worker joins the bunch count, on the device or not.  With one bunch over all the workers,
+   * index_bunch_assignments() below then needs no collective calls of its own. */
+  if (isSlave && distributedBeam) {
+    long idSlots = rfmode->bunchedBeamMode ? charge->idSlotsPerBunch : 0;
+    gpuTracking = gpu_mpi_one_bunch_on_device(T_FRFMODE, rfmode->bunchedBeamMode, np0, part0, &idSlots);
+    gpuOneBunch = idSlots == 0;
+  }
+  if (!gpuTracking && getElementOnGpu())
+    part0 = forceParticlesToCpu("FRFMODE physical-bunch CPU fallback");
+#  else
   if (getElementOnGpu()) {
     if (gpu_rfmode_single_bunch_supported(
           np0, rfmode->bunchedBeamMode, charge))
@@ -96,6 +110,7 @@ void track_through_frfmode(
     else
       part0 = forceParticlesToCpu("FRFMODE physical-bunch CPU fallback");
   }
+#  endif
 #endif
 
   if (rfmode->n_bins > max_n_bins) {
@@ -120,7 +135,11 @@ void track_through_frfmode(
     printf("FRFMODE: Determining bucket assignments\n");
     fflush(stdout);
 #endif
-    index_bunch_assignments(part0, np0, rfmode->bunchedBeamMode ? charge->idSlotsPerBunch : 0, Po, &time0, &ibParticle, &ipBucket, &npBucket, &nBuckets, -1);
+    index_bunch_assignments(part0, np0,
+#if defined(HAVE_GPU) && USE_MPI
+                            gpuOneBunch ? 0 :
+#endif
+                            rfmode->bunchedBeamMode ? charge->idSlotsPerBunch : 0, Po, &time0, &ibParticle, &ipBucket, &npBucket, &nBuckets, -1);
 #if USE_MPI
     if (mpiAbort)
       return;
@@ -208,7 +227,11 @@ void track_through_frfmode(
       tmean = 0;
 #ifdef HAVE_GPU
       if (gpuTracking) {
+#  if USE_MPI
+        tmean = gpu_rfmode_time_sum(np, Po); /* divided below, after the sum over the ranks */
+#  else
         tmean = gpu_rfmode_time_mean(np, Po);
+#  endif
       } else
 #endif
       if (isSlave) {

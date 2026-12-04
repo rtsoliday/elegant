@@ -192,6 +192,66 @@ class GpuActivityExemptionTests(unittest.TestCase):
                 regression.local_suite_configuration(root)
 
 
+class MpiSuiteSectionTests(unittest.TestCase):
+    mpi = {
+        "description": "for runs with a launcher",
+        "excluded_tests": [{"reason": "Pelegant refuses it", "tests": ["median-*"]}],
+        "gpu_activity_exempt_tests": [
+            {"reason": "off under MPI", "tests": ["ilmatrix-*", "beambeam-ring"]}],
+    }
+    manifest = {"test_set": {"suite": {"gpu_activity_exempt_tests": ["serial-*"], "mpi": mpi}}}
+    mpi_run = {"run_options": {"launcher": ["mpiexec", "-np", "4"]}}
+    serial_run = {"run_options": {"launcher": []}}
+
+    def test_valid_section_is_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "suite.json").write_text(json.dumps({"mpi": self.mpi}))
+            self.assertEqual(regression.local_suite_configuration(root)["mpi"], self.mpi)
+
+    def test_malformed_sections_are_rejected(self):
+        for mpi in (
+            [],
+            {"unknown": []},
+            {"excluded_tests": [{"tests": ["a"]}]},
+            {"excluded_tests": [{"reason": "", "tests": ["a"]}]},
+            {"excluded_tests": [{"reason": "r", "tests": "a"}]},
+            {"gpu_activity_exempt_tests": [{"reason": "r", "tests": []}]},
+            {"gpu_activity_exempt_tests": [{"reason": "r", "tests": ["a"], "extra": 1}]},
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "suite.json").write_text(json.dumps({"mpi": mpi}))
+                with self.assertRaises(regression.RegressionError, msg=mpi):
+                    regression.local_suite_configuration(root)
+
+    def test_exclusions_apply_to_discovery_but_not_to_named_tests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("median-cavity", "median-linac", "plain"):
+                (root / name).mkdir()
+                (root / name / "run.ele").write_text("&stop &end\n")
+            exclusions = regression.suite_mpi_reasons({"mpi": self.mpi}, "excluded_tests")
+            names, excluded = regression.select_tests(root, [], extra_exclusions=exclusions)
+            self.assertEqual(names, ["plain"])
+            self.assertEqual(excluded, ["median-cavity", "median-linac"])
+            names, excluded = regression.select_tests(root, [])
+            self.assertEqual(names, ["median-cavity", "median-linac", "plain"])
+            names, excluded = regression.select_tests(
+                root, ["median-cavity"], extra_exclusions=exclusions)
+            self.assertEqual((names, excluded), (["median-cavity"], []))
+
+    def test_activity_exemptions_need_a_launcher(self):
+        for name in ("ilmatrix-basic", "beambeam-ring"):
+            self.assertTrue(regression.gpu_activity_exempt(self.manifest, name, self.mpi_run))
+            self.assertEqual(
+                regression.gpu_activity_mpi_exemption(self.manifest, name, self.mpi_run),
+                "off under MPI")
+            self.assertFalse(regression.gpu_activity_exempt(self.manifest, name, self.serial_run))
+            self.assertFalse(regression.gpu_activity_exempt(self.manifest, name))
+        self.assertTrue(regression.gpu_activity_exempt(self.manifest, "serial-x", self.serial_run))
+        self.assertFalse(regression.gpu_activity_exempt(self.manifest, "plain", self.mpi_run))
+
 
 class PelegantRunTests(unittest.TestCase):
     def test_preference_discovery(self):

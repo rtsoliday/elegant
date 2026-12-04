@@ -16,7 +16,7 @@
 #include "mdb.h"
 #include "track.h"
 #include "aperture_search.h"
-#if defined(HAVE_GPU) && !USE_MPI
+#if defined(HAVE_GPU)
 #  include "gpu_search.h"
 #endif
 
@@ -2431,6 +2431,82 @@ long do_aperture_search_grid_p
    lines at the same time (if enough processors are available
 */
 
+#if defined(HAVE_GPU)
+/* gpu-Pelegant: tracks each line's last surviving trial of a split, and its first loss, again on the CPU,
+ * on the rank that owns it, as confirmBatchedApertureLines() does in serial, since the batch's arithmetic
+ * may be the device's.  The first losses then take the CPU's loss coordinates.  Every rank calls this; it
+ * returns the number of trials, over all ranks, the CPU decided otherwise. */
+static long confirmBatchedApertureSplit_p(RUN *run, VARY *control, LINE_LIST *beamline, long lines,
+                                          long nSteps, double **survived, double **xLost2,
+                                          double **yLost2, double **sLost2, const double *x0,
+                                          const double *y0, const double *dx, const double *dy,
+                                          const double *orbit, double **coord, long *effort) {
+  double *fix, *fixTotal, pCentral;
+  long line, step, kind, index, firstLost, mismatch = 0, mismatchTotal = 0, suppressed;
+
+  /* x, y and s of each line's first loss on the CPU, and whether it was tracked */
+  fix = (double *)calloc(4 * lines, sizeof(*fix));
+  fixTotal = (double *)calloc(4 * lines, sizeof(*fixTotal));
+  if (!fix || !fixTotal)
+    bombElegant("memory allocation failure (confirmBatchedApertureSplit_p)", NULL);
+  suppressed = gpuGetTrackingSuppressed();
+  gpuSetTrackingSuppressed(1);
+  for (line = 0; line < lines; line++) {
+    for (firstLost = 0; firstLost < nSteps; firstLost++)
+      if (!survived[line][firstLost])
+        break;
+    for (kind = 0; kind < 2; kind++) {
+      step = kind ? firstLost : firstLost - 1;
+      if (step < 0 || step >= nSteps)
+        continue;
+      index = line * nSteps + step;
+      if (myid != index % n_processors)
+        continue;
+      memcpy(coord[0], orbit, sizeof(*orbit) * 6);
+      if (!slope_mode) {
+        coord[0][0] = step * dx[line] + x0[line] + orbit[0];
+        coord[0][2] = step * dy[line] + y0[line] + orbit[2];
+      } else {
+        coord[0][1] = step * dx[line] + x0[line] + orbit[1];
+        coord[0][3] = step * dy[line] + y0[line] + orbit[3];
+      }
+      pCentral = run->p_central;
+      if (do_tracking(NULL, coord, 1, effort, beamline, &pCentral, NULL, NULL, NULL, NULL, run, control->i_step,
+                      APERTURE_TRACKING_FLAGS, control->n_passes, 0, NULL, NULL, NULL, NULL, NULL) == 1) {
+        if (kind)
+          mismatch++;
+      } else if (!kind)
+        mismatch++;
+      else {
+        fix[4 * line] = coord[0][0];
+        fix[4 * line + 1] = coord[0][2];
+        fix[4 * line + 2] = coord[0][4];
+        fix[4 * line + 3] = 1;
+      }
+    }
+  }
+  gpuSetTrackingSuppressed(suppressed);
+  MPI_Allreduce(&mismatch, &mismatchTotal, 1, MPI_LONG, MPI_SUM, MPI_COMM_WORLD);
+  if (!mismatchTotal) {
+    /* only the owner has a value: the sum is the owner's, as with xLost2 itself */
+    MPI_Allreduce(fix, fixTotal, 4 * lines, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    for (line = 0; line < lines; line++) {
+      if (!fixTotal[4 * line + 3])
+        continue;
+      for (firstLost = 0; firstLost < nSteps; firstLost++)
+        if (!survived[line][firstLost])
+          break;
+      xLost2[line][firstLost] = fixTotal[4 * line];
+      yLost2[line][firstLost] = fixTotal[4 * line + 1];
+      sLost2[line][firstLost] = fixTotal[4 * line + 2];
+    }
+  }
+  free(fix);
+  free(fixTotal);
+  return mismatchTotal;
+}
+#endif
+
 long do_aperture_search_line_p(
   RUN *run,
   VARY *control,
@@ -2450,6 +2526,11 @@ long do_aperture_search_line_p(
   double **xLost2, **yLost2, **sLost2;
   double **survived, **buffer;
   long maxSteps;
+#if defined(HAVE_GPU)
+  /* gpu-Pelegant: each rank tracks its trials of a split as one batch */
+  double **batchCoord = NULL;
+  long *batchLine = NULL, *batchStep = NULL, nBatch = 0, batchCapacity = 0, batched = 0;
+#endif
 #  if DEBUG
   FILE *fpd, *fpd2, *fpd3;
   char s[100];
@@ -2476,6 +2557,31 @@ long do_aperture_search_line_p(
     maxSteps = nx;
 
   coord = (double **)czarray_2d(sizeof(**coord), 1, totalPropertiesPerParticle);
+
+#if defined(HAVE_GPU)
+  {
+    /* Batched when serial gpu-elegant's batched line search would take the first split: the thresholds
+     * take the whole split, as in serial.  Every rank must decide alike, since the check of each split's
+     * boundary makes collective calls.  distributedBeam is 0 here unless a beam command set it. */
+    long trials = lines * nx;
+    int mine = !distributedBeam && gpu_batched_search_tracking_enabled(trials) &&
+               gpu_batched_search_beamline_supported(beamline) &&
+               gpu_batched_aperture_search_worthwhile(beamline, trials),
+        all = 0;
+    MPI_Allreduce(&mine, &all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    batched = all;
+    if (batched) {
+      batchCapacity = (lines * maxSteps + n_processors - 1) / n_processors;
+      batchCoord = (double **)czarray_2d(sizeof(**batchCoord), batchCapacity, totalPropertiesPerParticle);
+      batchLine = (long *)tmalloc(sizeof(*batchLine) * batchCapacity);
+      batchStep = (long *)tmalloc(sizeof(*batchStep) * batchCapacity);
+      if (verbosity >= 1 && isMaster) {
+        printf("** Each rank tracks its trials of a split as one batch\n");
+        fflush(stdout);
+      }
+    }
+  }
+#endif
 
   /* These arrays are used to store results for each line and each step on the line */
   survived = (double **)czarray_2d(sizeof(**survived), lines, maxSteps);
@@ -2570,7 +2676,13 @@ long do_aperture_search_line_p(
   }
 
   /* For each split, loop over lines and steps on lines to evaluate which particles survive */
+#if defined(HAVE_GPU)
+lineSearchStart:
+#endif
   for (split = 0; split <= n_splits; split++) {
+#if defined(HAVE_GPU)
+    nBatch = 0;
+#endif
     if (split == 0)
       nSteps = nx;
     else
@@ -2628,6 +2740,27 @@ long do_aperture_search_line_p(
         fflush(fpd2);
 #  endif
 
+#if defined(HAVE_GPU)
+        if (batched) {
+          /* queued: the rank's trials of this split are tracked together after the loop */
+          if (nBatch >= batchCapacity)
+            bombElegant("batch overflow in parallel aperture search", NULL);
+          memset(batchCoord[nBatch], 0, sizeof(**batchCoord) * totalPropertiesPerParticle);
+          memcpy(batchCoord[nBatch], orbit, sizeof(*orbit) * 6);
+          if (!slope_mode) {
+            batchCoord[nBatch][0] = step * dx[line] + x0[line] + orbit[0];
+            batchCoord[nBatch][2] = step * dy[line] + y0[line] + orbit[2];
+          } else {
+            batchCoord[nBatch][1] = step * dx[line] + x0[line] + orbit[1];
+            batchCoord[nBatch][3] = step * dy[line] + y0[line] + orbit[3];
+          }
+          batchCoord[nBatch][particleIDIndex] = nBatch + 1;
+          batchLine[nBatch] = line;
+          batchStep[nBatch++] = step;
+          continue;
+        }
+#endif
+
         /* Track a particle */
         memcpy(coord[0], orbit, sizeof(*orbit) * 6);
         if (!slope_mode) {
@@ -2666,6 +2799,28 @@ long do_aperture_search_line_p(
 #  endif
       }
     }
+#if defined(HAVE_GPU)
+    if (batched && nBatch) {
+      long ip, id, nSurvived;
+      /* each trial's result by its ID, as in the loop above; lost trials keep their loss coordinates */
+      p_central = run->p_central;
+      nSurvived = do_tracking(NULL, batchCoord, nBatch, &effort, beamline, &p_central,
+                              NULL, NULL, NULL, NULL, run, control->i_step,
+                              APERTURE_TRACKING_FLAGS, control->n_passes, 0, NULL, NULL, NULL, NULL, NULL);
+      for (ip = 0; ip < nBatch; ip++) {
+        id = (long)batchCoord[ip][particleIDIndex] - 1;
+        if (id < 0 || id >= nBatch)
+          bombElegant("invalid trial ID in batched parallel aperture search", NULL);
+        if (ip < nSurvived)
+          survived[batchLine[id]][batchStep[id]] = 1;
+        else {
+          xLost2[batchLine[id]][batchStep[id]] = batchCoord[ip][0];
+          yLost2[batchLine[id]][batchStep[id]] = batchCoord[ip][2];
+          sLost2[batchLine[id]][batchStep[id]] = batchCoord[ip][4];
+        }
+      }
+    }
+#endif
     /* Wait for all processors to exit the loop */
 #  if MPI_DEBUG
     printf("Waiting on barrier after loop over all lines\n");
@@ -2685,6 +2840,22 @@ long do_aperture_search_line_p(
 
     MPI_Allreduce(sLost2[0], buffer[0], lines * maxSteps, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     memcpy(sLost2[0], buffer[0], sizeof(double) * lines * maxSteps);
+
+#if defined(HAVE_GPU)
+    if (batched &&
+        confirmBatchedApertureSplit_p(run, control, beamline, lines, nSteps, survived, xLost2, yLost2, sLost2,
+                                      x0, y0, dx, dy, orbit, coord, &effort)) {
+      /* as serial gpu-elegant reruns the scalar search: every rank starts again, a trial at a time */
+      if (isMaster)
+        fprintf(stderr, "elegant CUDA: batched parallel aperture search disagreed with the CPU at split %ld; rerunning the search a trial at a time.\n", split);
+      batched = 0;
+      for (line = 0; line < lines; line++) {
+        xLimit[line] = yLimit[line] = 0;
+        xLost[line] = yLost[line] = sLost[line] = DBL_MAX;
+      }
+      goto lineSearchStart;
+    }
+#endif
 
 #  if DEBUG
     for (line = 0; line < lines; line++)
@@ -2710,7 +2881,12 @@ long do_aperture_search_line_p(
           free_czarray_2d((void **)yLost2, lines, maxSteps);
           free_czarray_2d((void **)sLost2, lines, maxSteps);
           free_czarray_2d((void **)buffer, lines, maxSteps);
-          
+#if defined(HAVE_GPU)
+          if (batchCoord)
+            free_czarray_2d((void **)batchCoord, batchCapacity, totalPropertiesPerParticle);
+          free(batchLine);
+          free(batchStep);
+#endif
           free(dx);
           free(dy);
           free(x0);
@@ -2836,6 +3012,12 @@ long do_aperture_search_line_p(
   free_czarray_2d((void **)yLost2, lines, maxSteps);
   free_czarray_2d((void **)sLost2, lines, maxSteps);
   free_czarray_2d((void **)buffer, lines, maxSteps);
+#if defined(HAVE_GPU)
+  if (batchCoord)
+    free_czarray_2d((void **)batchCoord, batchCapacity, totalPropertiesPerParticle);
+  free(batchLine);
+  free(batchStep);
+#endif
 
   free(dx);
   free(dy);

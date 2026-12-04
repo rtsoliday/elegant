@@ -19,6 +19,7 @@ typedef struct {
   double delta, interval, limit, survivedDelta, lostDelta;
   double xLost, yLost, sLost, deltaLost, tune[2];
   long lostPass;
+  long row; /* its output row on this rank */
 } MOMENTUM_LANE;
 
 static void momentumReferenceCapture(MOMENTUM_REFERENCE *state, LINE_LIST *beamline) {
@@ -223,7 +224,7 @@ static long doMomentumApertureSearchIndependent(
   unsigned char *boundaryMismatch;
   long capacity, tasks, i, offset, count, active, left, ip, id, code;
   long suppressed, replays = 0, fallbacks = 0, gpuElements = 0, batches = 0;
-  long scalarCommandFallback = 0;
+  long scalarCommandFallback = 0, mySides = 0, myRows = 0, nextRow;
   long batchBoundaryReplay = !batchBoundaryOption ||
     strtol(batchBoundaryOption, NULL, 10) != 0;
   long profileBoundaryReplay = profileBoundaryOption &&
@@ -257,14 +258,18 @@ static long doMomentumApertureSearchIndependent(
     reason = "watch-file output is enabled";
   else if (output_mode > 1)
     reason = "unsupported momentum output mode";
-  else if (nElem <= 0 || nElem > LONG_MAX / 2)
+  else if (nElem == 0)
+    reason = "no location to search on this rank"; /* gpu-Pelegant; serial elegant stops first */
+  else if (nElem < 0 || nElem > LONG_MAX / 2)
     reason = "invalid or oversized selected location count";
   else if (trackingWedgeFunctionsActive())
     reason = "external tracking callbacks are already installed";
   else if (gpuGetTrackingSuppressed())
     reason = "GPU tracking is explicitly suppressed";
-  else if (!gpu_batched_search_tracking_enabled(2 * nElem))
+  else if (!gpu_batched_search_tracking_enabled(momentumAllSides))
     reason = "batch below threshold or batched search disabled";
+  else if (momentumJobsMine(nElem, &mySides, &myRows), !mySides)
+    reason = "no side to search on this rank";
   else
     gpu_momentum_search_beamline_supported(beamline, &reason);
   if (reason) {
@@ -285,7 +290,9 @@ static long doMomentumApertureSearchIndependent(
         value += step;
       }
     }
-    capacity = initial > capacity / nElem ? capacity : initial * nElem;
+    /* the initial candidates of this rank's elements (nElem in serial) */
+    count = (mySides + 1) / 2;
+    capacity = initial > capacity / count ? capacity : initial * count;
   }
   if (capacity <= 0) {
     fprintf(stderr, "elegant CUDA: independent momentum search fallback: no batch memory budget.\n");
@@ -321,13 +328,21 @@ static long doMomentumApertureSearchIndependent(
     }
   }
   momentumReferenceCapture(&prepared, beamline);
-  tasks = 2 * nElem;
+  tasks = mySides;
   lane = tmalloc(tasks * sizeof(*lane));
   target = tmalloc(nElem * sizeof(*target));
-  for (i = 0; i < nElem; i++) {
+  for (i = tasks = nextRow = 0; i < nElem; i++) {
+    long side;
     target[i] = elementArray[i]->succ ? elementArray[i]->succ : elem0;
-    momentumLaneInit(lane + 2 * i, i, 0);
-    momentumLaneInit(lane + 2 * i + 1, i, 1);
+    for (side = 0; side < 2; side++) {
+      if (!momentumJobIsMine(i, side))
+        continue;
+      momentumLaneInit(lane + tasks, i, side);
+      /* output_mode=0: an element's two sides share its row */
+      lane[tasks++].row = output_mode ? nextRow++ : nextRow;
+    }
+    if (!output_mode && momentumJobIsMine(i, 0))
+      nextRow++;
   }
   coord = (double **)czarray_2d(sizeof(**coord), capacity, totalPropertiesPerParticle);
   resultCoord = (double **)czarray_2d(sizeof(**resultCoord), capacity, totalPropertiesPerParticle);
@@ -576,7 +591,7 @@ static long doMomentumApertureSearchIndependent(
   for (i = 0; i < tasks; i++) {
     MOMENTUM_LANE *item = lane + i;
     long mismatch = batchBoundaryReplay ? boundaryMismatch[i] : 0;
-    long row = output_mode ? i : i / 2;
+    long row = item->row;
     long slot = output_mode ? 0 : item->side;
     if (!batchBoundaryReplay && item->actualSurvivor) {
       code = momentumScalarTrial(run, control, beamline, startingCoord,
@@ -647,5 +662,5 @@ static long doMomentumApertureSearchIndependent(
   free(seen); free(boundaryMismatch); free(history); free(historyCount);
   fprintf(stderr, "elegant CUDA: independent momentum summary: batches=%ld gpuElements=%ld cpuReplays=%ld scalarFallbacks=%ld.\n",
           batches, gpuElements, replays, fallbacks);
-  return scalarCommandFallback ? -1 : (output_mode ? tasks : nElem) - 1;
+  return scalarCommandFallback ? -1 : myRows - 1;
 }

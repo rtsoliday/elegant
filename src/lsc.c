@@ -95,6 +95,14 @@ void track_through_lscdrift(double **part, int64_t np, LSCDRIFT *LSC, double Po,
     startGpuTimer();
     gpu_track_through_lscdrift(np, LSC, Po, charge);
 #  ifdef GPU_VERIFY
+#    if USE_MPI
+    /* the device path made this routine's collective calls; the CPU's would make them again on this rank
+     * only, so it isn't run, and the host takes the device's result for the checks that follow */
+    if (distributedBeam) {
+      forceParticlesToCpu("verify: LSCDRIFT tracked on the device under MPI");
+      return;
+    }
+#    endif
     /* If this is no longer set, a fallback has already tracked these particles on the CPU */
     if (getElementOnGpu()) {
       startCpuTimer();

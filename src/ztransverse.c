@@ -82,6 +82,11 @@ void track_through_ztransverse(double **part0, int64_t np0, ZTRANSVERSE *ztransv
 #endif
 
 #ifdef HAVE_GPU
+#  if USE_MPI
+  long gpuOneBunch = 0;
+  /* with a distributed beam the device path comes after the bunch count, below */
+  if (!distributedBeam)
+#  endif
   if (getElementOnGpu()) {
     long action = gpu_ztransverse_bunched_mode_action(np0, ztransverse, charge);
     if (action == GPU_BUNCHED_WAKE_UNSUPPORTED) {
@@ -117,8 +122,30 @@ void track_through_ztransverse(double **part0, int64_t np0, ZTRANSVERSE *ztransv
 
   //not_first_call += 1;
 
+#if defined(HAVE_GPU) && USE_MPI
+  /* Every worker joins the bunch count, on the device or not; a one-bunch beam on the device then makes the
+   * rest of this routine's collective calls in gpu_track_through_ztransverse_mpi() */
+  if (distributedBeam && isSlave) {
+    long idSlots = (charge && ztransverse->bunchedBeamMode) ? charge->idSlotsPerBunch : 0;
+    if (gpu_mpi_one_bunch_on_device(T_ZTRANSVERSE, ztransverse->bunchedBeamMode, np0, part0, &idSlots)) {
+      gpu_track_through_ztransverse_mpi(np0, ztransverse, Po, run, i_pass, i_pass0, charge);
+#  ifdef GPU_VERIFY
+      forceParticlesToCpu("verify: ZTRANSVERSE tracked on the device under MPI");
+#  endif
+      return;
+    }
+    gpuOneBunch = idSlots == 0;
+    if (getElementOnGpu())
+      part0 = forceParticlesToCpu("ZTRANSVERSE CPU path under MPI");
+  }
+#endif
+
   if (isSlave || !distributedBeam) {
-    index_bunch_assignments(part0, np0, (charge && ztransverse->bunchedBeamMode) ? charge->idSlotsPerBunch : 0, Po, &time0, &ibParticle, &ipBucket, &npBucket, &nBuckets, -1);
+    index_bunch_assignments(part0, np0,
+#if defined(HAVE_GPU) && USE_MPI
+                            gpuOneBunch ? 0 :
+#endif
+                            (charge && ztransverse->bunchedBeamMode) ? charge->idSlotsPerBunch : 0, Po, &time0, &ibParticle, &ipBucket, &npBucket, &nBuckets, -1);
 #if USE_MPI
     if (mpiAbort)
       return;

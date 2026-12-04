@@ -264,6 +264,12 @@ ifneq ($(CUDA_REQUESTED),)
     CXXFLAGS += -DGPU_VERIFY=1
     NVCCFLAGS += -DGPU_VERIFY=1
   endif
+  # Per-architecture variant used by "make gpu-Pelegant-all-sm": its own object
+  # directory, installed as gpu-Pelegant-<sm>.
+  ifeq ($(GPU_ARCH_VARIANT),1)
+    OBJ_DIR := $(OBJ_DIR).$(CUDA_ARCH)
+    PELEGANT_INSTALL_NAME = gpu-Pelegant-$(CUDA_ARCH)$(EXEEXT)
+  endif
   CFLAGS += $(OG_OPT_FLAG) -DHAVE_GPU=1 -Igpu -I$(CUDA_HOME)/include
   CXXFLAGS += $(OG_OPT_FLAG) -DHAVE_GPU=1 -Igpu -I$(CUDA_HOME)/include
   # CUDA 13 CCCL headers require C++17, including with older host defaults.

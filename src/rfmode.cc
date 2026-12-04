@@ -78,6 +78,9 @@ void track_through_rfmode(
   int64_t np_total;
 #ifdef HAVE_GPU
   long gpuTracking = 0;
+#  if USE_MPI
+  long gpuOneBunch = 0;
+#  endif
 #endif
 #if USE_MPI
   long nonEmptyBins = 0;
@@ -208,6 +211,17 @@ void track_through_rfmode(
     rfmode->RaInternal = 2 * rfmode->Rs;
 
 #ifdef HAVE_GPU
+#  if USE_MPI
+  /* Every worker joins the bunch count, on the device or not.  With one bunch over all the workers,
+   * index_bunch_assignments() below then needs no collective calls of its own. */
+  if (isSlave && distributedBeam) {
+    long idSlots = (charge && rfmode->bunchedBeamMode) ? charge->idSlotsPerBunch : 0;
+    gpuTracking = gpu_mpi_one_bunch_on_device(T_RFMODE, rfmode->bunchedBeamMode, np0, part0, &idSlots);
+    gpuOneBunch = idSlots == 0;
+  }
+  if (!gpuTracking && getElementOnGpu())
+    part0 = forceParticlesToCpu("RFMODE physical-bunch CPU fallback");
+#  else
   if (getElementOnGpu()) {
     if (gpu_rfmode_single_bunch_supported(
           np0, rfmode->bunchedBeamMode, charge))
@@ -215,6 +229,7 @@ void track_through_rfmode(
     else
       part0 = forceParticlesToCpu("RFMODE physical-bunch CPU fallback");
   }
+#  endif
 #endif
 
   if (rfmode->n_bins > max_n_bins) {
@@ -238,7 +253,11 @@ void track_through_rfmode(
 #ifdef DEBUG
     printf("RFMODE: Determining bucket assignments\n");
 #endif
-    index_bunch_assignments(part0, np0, (charge && rfmode->bunchedBeamMode) ? charge->idSlotsPerBunch : 0, Po, &time0, &ibParticle, &ipBucket, &npBucket, &nBuckets, -1);
+    index_bunch_assignments(part0, np0,
+#if defined(HAVE_GPU) && USE_MPI
+                            gpuOneBunch ? 0 :
+#endif
+                            (charge && rfmode->bunchedBeamMode) ? charge->idSlotsPerBunch : 0, Po, &time0, &ibParticle, &ipBucket, &npBucket, &nBuckets, -1);
 #if USE_MPI
     if (mpiAbort)
       return;
@@ -334,7 +353,11 @@ void track_through_rfmode(
       tmean = DBL_MAX;
 #ifdef HAVE_GPU
       if (gpuTracking) {
+#  if USE_MPI
+        tmean = gpu_rfmode_time_sum(np, Po); /* divided below, after the sum over the workers */
+#  else
         tmean = gpu_rfmode_time_mean(np, Po);
+#  endif
       } else
 #endif
       if (isSlave) {
