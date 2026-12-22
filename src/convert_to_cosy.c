@@ -130,9 +130,9 @@ void convert_to_cosy(char *outputfile, LINE_LIST *beamline,
       kquad = (KQUAD *)eptr->p_elem;
       fprintf(fp, "  PROCEDURE %s ;\n", eptr->name);
       fprintf(fp, "    { K1 = %e, R = %e, BRho = %e }\n",
-              kquad->k1, quadBoreRadius, BRho);
+              kquadK1(kquad, eptr->Pref_input), quadBoreRadius, BRho);
       fprintf(fp, "    MQ %.15g %.15g %.15g ; \n",
-              kquad->length, -kquad->k1 * BRho * quadBoreRadius, quadBoreRadius);
+              kquad->length, -kquadK1(kquad, eptr->Pref_input) * BRho * quadBoreRadius, quadBoreRadius);
       fprintf(fp, "  ENDPROCEDURE; \n");
       break;
     case T_SBEN:

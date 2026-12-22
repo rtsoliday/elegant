@@ -66,7 +66,7 @@ void sdds_strength_output(char *output, LINE_LIST *beamline, char *input) {
     case T_KQUAD:
       if ((L = ((KQUAD *)eptr->p_elem)->lEffective) == 0)
         L = ((KQUAD *)eptr->p_elem)->length;
-      KnL = ((KQUAD *)eptr->p_elem)->k1 * L;
+      KnL = kquadK1((KQUAD *)eptr->p_elem, eptr->Pref_input) * L;
       n = 1;
       param_name = "K1";
       KnL2PF = 1 / L;
