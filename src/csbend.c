@@ -1219,6 +1219,20 @@ long track_through_csbend(double **part, int64_t n_part, CSBEND *csbend, double 
     csbend->b[7] = csbend->k7 * rho0;
     csbend->b[8] = csbend->k8 * rho0;
   }
+  /* The whole field expansion is scaled by the dipole field, 1+FSE+FSE_DIPOLE+(FSE correction).  K1-K8 and B1-B8
+   * are independent strengths, so these adjustments ensure that FSE_DIPOLE and the FSE correction (which only
+   * adjusts the dipole field) don't affect them: the quadrupole term is scaled by 1+FSE+FSE_QUADRUPOLE and all
+   * higher terms by 1+FSE.  F1-F8 and G1-G8 are fractions of the main field at XREFERENCE, so they are added
+   * afterward and scale with the dipole field.  (Formerly orders 3-8 were not adjusted, the F/G terms were
+   * adjusted along with K/B, and the FSE correction was not removed.) */
+  {
+    long iOrder;
+    double dipoleFactor;
+    dipoleFactor = 1 + csbend->fse + csbend->fseDipole + (csbend->fseCorrection ? csbend->fseCorrectionValue : 0);
+    csbend->b[1] *= (1 + csbend->fse + csbend->fseQuadrupole) / dipoleFactor;
+    for (iOrder = 2; iOrder < 9; iOrder++)
+      csbend->b[iOrder] *= (1 + csbend->fse) / dipoleFactor;
+  }
   for (j = 0; j < 9; j++)
     csbend->c[j] = 0;
   if (csbend->xReference > 0) {
@@ -1246,11 +1260,6 @@ long track_through_csbend(double **part, int64_t n_part, CSBEND *csbend, double 
       term *= (i + 2) / csbend->xReference;
     }
   }
-  /* these adjustments ensure that we don't apply FSE+FSEDIPOLE twice for quadrupole and sextupole terms */
-  csbend->b[1] *= (1 + csbend->fse + csbend->fseQuadrupole) / (1 + csbend->fse + csbend->fseDipole);
-  csbend->c[1] *= (1 + csbend->fse + csbend->fseQuadrupole) / (1 + csbend->fse + csbend->fseDipole);
-  csbend->b[2] *= (1 + csbend->fse) / (1 + csbend->fse + csbend->fseDipole);
-  csbend->c[2] *= (1 + csbend->fse) / (1 + csbend->fse + csbend->fseDipole);
 
   csbend->b[0] = csbend->xKick / csbend->angle;
   csbend->c[0] = csbend->yKick / csbend->angle;
@@ -1286,6 +1295,10 @@ long track_through_csbend(double **part, int64_t n_part, CSBEND *csbend, double 
   if (fabs(fse + 1) < 1e-12)
     fse = -1 + 1e-12;
   rho_actual = 1 / ((1 + fse) * h);
+  /* The field expansion is scaled by the dipole field, 1+fse.  XKICK and YKICK are steering angles that must not
+   * scale with FSE, FSE_DIPOLE, or the FSE correction, so remove that factor from them. */
+  csbend->b[0] /= 1 + fse;
+  csbend->c[0] /= 1 + fse;
 
   /*
   if (1) {
@@ -2021,8 +2034,11 @@ long integrate_csbend_ordn(
 #define S Qf[4]
 #define DPoP Qf[5]
 
-  /* Factor to convert the normalzed field values (Fx,Fy) to (Bx, By) */  
-  fieldConversion = -1/rho0/(particleCharge/(particleMass*c_mks*p0));
+  /* Factor to convert the normalzed field values (Fx,Fy) to (Bx, By), used only for the spin update.
+   * ANGLE is geometric (it pertains to the tracked particle), so this is the electron-equivalent field,
+   * matching the charge -particleCharge*particleRelSign given to updateSpinQuaternionLocalFS().
+   * Formerly particleRelSign was missing, which reversed the precession for positive particles. */
+  fieldConversion = -1/rho0/(particleCharge/(particleMass*c_mks*p0))*particleRelSign;
   
   if (refTrajectoryMode && refTrajectoryPoints != n)
     bombElegant("Problem with recorded reference trajectory for CSBEND element---has wrong number of points\n", NULL);
@@ -2805,6 +2821,23 @@ long track_through_csbendCSR_cuda_resident_entry(
   return result;
 }
 #endif
+
+/* Is a CSRDRIFT that uses the stored CSR wake grid (CSR on, not Stupakov mode) next after this
+ * CSRCSBEND, before any other CSRCSBEND? */
+static long csrDriftUsingWakeGridFollows(ELEMENT_LIST *eptr) {
+  ELEMENT_LIST *next;
+  CSRDRIFT *csrDrift;
+  for (next = eptr ? eptr->succ : NULL; next; next = next->succ) {
+    if (next->type == T_CSRCSBEND)
+      return 0;
+    if (next->type == T_CSRDRIFT) {
+      csrDrift = (CSRDRIFT *)next->p_elem;
+      if (csrDrift->csr && !csrDrift->useStupakov)
+        return 1;
+    }
+  }
+  return 0;
+}
 
 long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, double p_error,
                              double Po, double **accepted, double z_start, double z_end,
@@ -3906,7 +3939,7 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
 #  endif
         convertFromCSBendCoords(sliceAnalysisPart, n_part, rho0, cos_ttilt, sin_ttilt, 1);
         performSliceAnalysisOutput(tContext.sliceAnalysis, sliceAnalysisPart, n_part,
-                                   0, tContext.step, Po,
+                                   tContext.step, Po,
                                    macroParticleCharge * n_part,
                                    tContext.elementName,
                                    z_start + (kick * (z_end - z_start)) / (csbend->nSlices - 1),
@@ -4065,6 +4098,10 @@ long track_through_csbendCSR(double **part, int64_t n_part, CSRCSBEND *csbend, d
     ctLower = ctUpper = dct = 0;
     csrWake.dctBin = dct;
     csrWake.s0 = ctLower + dzf;
+    if (csbend->binOnce && n_partMoreThanOne && !csrInhibit && !csbend->csrBlock &&
+        csrDriftUsingWakeGridFollows(eptr))
+      printWarningForTracking("CSRCSBEND with BIN_ONCE=1 provides no CSR wake to following CSRDRIFT elements.",
+                              "CSRDRIFT applies CSR after BIN_ONCE only with USE_STUPAKOV=1; attenuation-length, overtaking-length and Saldin modes apply no CSR kick.");
   }
 
   i_top = n_part - 1;
@@ -4667,6 +4704,32 @@ printWarningForTracking("USE_STUPAKOV=1 is recommended for CSRDRIFT elements.",
                         "This is the most physical model available in elegant.");
 
 dct = csrWake.dctBin;
+if (dct <= 0) {
+  /* No wake grid (the preceding CSRCSBEND has BIN_ONCE=1; CSRCSBEND warns about this), so there
+   * is no CSR wake to apply: track as an ordinary drift */
+#if USE_MPI
+  if (isSlave || !distributedBeam) {
+#endif
+#if defined(HAVE_GPU)
+    if (csrGpuDriftResident) {
+      gpu_csr_drift_plain(np, csrDrift->linearOptics, csrDrift->length);
+      return np;
+    }
+#endif
+    if (csrDrift->linearOptics) {
+      int64_t i;
+      for (i = 0; i < np; i++) {
+        part[i][0] += csrDrift->length * part[i][1];
+        part[i][2] += csrDrift->length * part[i][3];
+        part[i][4] += csrDrift->length;
+      }
+    } else
+      exactDrift(part, np, csrDrift->length);
+#if USE_MPI
+  }
+#endif
+  return np;
+}
 if (csrDrift->dz > 0) {
   if ((nKicks = csrDrift->length / csrDrift->dz) < 1)
     nKicks = 1;
@@ -5607,13 +5670,13 @@ long track_through_driftCSR_Stupakov(double **part, int64_t np, CSRDRIFT *csrDri
                                  useGpuResident ?
                                    copyParticlesToCpuReadOnly("CSRDRIFT resident slice analysis output") :
                                    part,
-                                 np, 0, tContext.step, Po,
+                                 np, tContext.step, Po,
                                  csrWake.MPCharge * np,
                                  tContext.elementName,
                                  zOutput, 0);
 #else
       performSliceAnalysisOutput(tContext.sliceAnalysis, part, np,
-                                 0, tContext.step, Po,
+                                 tContext.step, Po,
                                  csrWake.MPCharge * np,
                                  tContext.elementName,
                                  zOutput, 0);
