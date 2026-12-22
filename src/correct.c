@@ -592,18 +592,23 @@ void add_steering_element(CORRECTION *correct, LINE_LIST *beamline, RUN *run, NA
 
   if (limit && (limit < tweek || limit < 0))
     bombElegant("invalid limit specified for steering element", NULL);
+  if (resolution < 0)
+    bombElegant("invalid resolution specified for steering element (must be >= 0)", NULL);
 
   if (target && (strcmp(target, "fast_orbit_feedback") == 0 || strcmp(target, "fofb") == 0)) {
     /* FOFB-owned intake: route to the fast_orbit_feedback command's own steering
        lists instead of the global &correct SLx/SLy.  fofbAddSteerElem partitions
        by item (FREQ -> RF cavities, else -> plane correctors). */
     long fplane = (plane[0] == 'v' || plane[0] == 'V') ? 2 : 0;
-    if (!fofbAddSteerElem(fplane, name, item, element_type, tweek, limit,
+    if (!fofbAddSteerElem(fplane, name, item, element_type, tweek, limit, resolution,
                           start_occurence, end_occurence, occurence_step, s_start, s_end,
                           beamline, run, verbose))
       bombElegant("no match to given element name or type for fast_orbit_feedback steering_element", NULL);
     return;
   }
+  if (resolution)
+    printWarning("steering_element: resolution is used only by fast_orbit_feedback (target=\"fofb\").",
+                 "It is ignored for the correct command.");
 
   /* Reaching here means the command targets the ordinary &correct lists, not the feedback. */
   nNonFOFBSteeringElements++;

@@ -12,6 +12,7 @@
     STRING plane = "h";
     double tweek = 1e-6;
     double limit = 0;
+    double resolution = 0;
     long start_occurence = 0;
     long end_occurence = 0;
     long occurence_step = 1;
