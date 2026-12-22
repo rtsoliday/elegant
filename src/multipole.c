@@ -872,6 +872,7 @@ long multipole_tracking2(
   DQCOR *dqcor;
   double lEffective = -1, lEnd = 0;
   double K0, J0;
+  double kquadFringeK1 = 0; /* effective KQUAD gradient (B/BORE or K1, with FSE) for the fringes */
   short doEndDrift = 0, malignMethod;
 
   MULTIPOLE_DATA *multData = NULL, *steeringMultData = NULL, *edgeMultData = NULL;
@@ -926,11 +927,15 @@ long multipole_tracking2(
       lEnd = (kquad->length - lEffective) / 2;
       doEndDrift = 1;
     }
-    if (kquad->bore)
+    /* If BORE is nonzero, B/BORE takes precedence and the stored K1 is ignored */
+    if (kquad->bore) {
       /* KnL = d^nB/dx^n * L/(B.rho) = n! B(a)/a^n * L/(B.rho) * (1+FSE) */
       KnL[0] = kquad->B / kquad->bore * (particleCharge / (particleMass * c_mks * Po)) * lEffective * (1 + kquad->fse);
-    else
+    } else {
       KnL[0] = kquad->k1 * lEffective * (1 + kquad->fse);
+    }
+    /* The fringes use the same gradient as the body */
+    kquadFringeK1 = kquadK1(kquad, Po) * (1 + kquad->fse);
     drift = lEffective;
     tilt = kquad->tilt;
     pitch = kquad->pitch;
@@ -1161,9 +1166,9 @@ long multipole_tracking2(
   setupMultApertureData(&apertureData, -tilt, apcontour, maxamp, apFileData, NULL, z_start + drift / 2, elem);
 
   if (iSlice <= 0) {
+    /* rotateBeamCoordinatesForMisalignment(), called for the tilt by every MALIGN_METHOD, also
+       rotates the spins; rotating them again here rolled the precession axis by twice the tilt */
     offsetParticlesForMisalignment(malignMethod, particle, n_part, dx, dy, dz, pitch, yaw, 0.0, tilt, 0.0, drift, 1);
-    if (spinCoordOffset && tilt)
-      rotateSpinsCoordinateSystem(particle, n_part, tilt);
 
     if (doEndDrift) {
       exactDrift(particle, n_part, lEnd);
@@ -1173,7 +1178,7 @@ long multipole_tracking2(
     switch (elem->type) {
     case T_KQUAD:
       if (kquad->edge1_effects > 0)
-        quadFringe(particle, n_part, kquad->k1, kquad->fringeIntM, kquad->fringeIntP, kquad->length < 0, -1,
+        quadFringe(particle, n_part, kquadFringeK1, kquad->fringeIntM, kquad->fringeIntP, kquad->length < 0, -1,
                    kquad->edge1_effects, kquad->edge1Linear, kquad->edge1NonlinearFactor);
       break;
     default:
@@ -1266,7 +1271,7 @@ long multipole_tracking2(
     switch (elem->type) {
     case T_KQUAD:
       if (kquad->edge2_effects > 0)
-        quadFringe(particle, n_part, kquad->k1, kquad->fringeIntM, kquad->fringeIntP, kquad->length < 0, 1,
+        quadFringe(particle, n_part, kquadFringeK1, kquad->fringeIntM, kquad->fringeIntP, kquad->length < 0, 1,
                    kquad->edge2_effects, kquad->edge2Linear, kquad->edge2NonlinearFactor);
       break;
     default:
@@ -1279,8 +1284,7 @@ long multipole_tracking2(
 
     if (dx || dy || dz || tilt || pitch || yaw) 
       offsetParticlesForMisalignment(malignMethod, particle, n_part, dx, dy, dz, pitch, yaw, 0.0, tilt, 0.0, drift, 2);
-    if (spinCoordOffset && tilt)
-      rotateSpinsCoordinateSystem(particle, n_part, -tilt);
+    /* the spins are rotated back with the coordinates, as at the entrance */
   }
 
   if (freeMultData && multData->copy) {
@@ -1833,9 +1837,9 @@ void computeTotalErrorMultipoleFields(MULTIPOLE_DATA *totalMult,
       for (i = 0; i < edgeMult->orders; i++) {
         edgeMult->KnL[i] = sFactor * edgeMult->anMod[i];
         edgeMult->JnL[i] = sFactor * edgeMult->bnMod[i];
-        if ((minOrder && minOrder[0] >= 0 && totalMult->order[i] < minOrder[0]) || (maxOrder && maxOrder[0] >= 0 && totalMult->order[i] > maxOrder[0]))
+        if ((minOrder && minOrder[0] >= 0 && edgeMult->order[i] < minOrder[0]) || (maxOrder && maxOrder[0] >= 0 && edgeMult->order[i] > maxOrder[0]))
           edgeMult->KnL[i] = 0;
-        if ((minOrder && minOrder[1] >= 0 && totalMult->order[i] < minOrder[1]) || (maxOrder && maxOrder[1] >= 0 && totalMult->order[i] > maxOrder[1]))
+        if ((minOrder && minOrder[1] >= 0 && edgeMult->order[i] < minOrder[1]) || (maxOrder && maxOrder[1] >= 0 && edgeMult->order[i] > maxOrder[1]))
           edgeMult->JnL[i] = 0;
       }
     }
