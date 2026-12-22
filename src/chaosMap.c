@@ -58,6 +58,53 @@ static SDDS_DEFINITION parameter_definition[N_PARAMETERS] = {
 
 static SDDS_DATASET SDDS_cmap;
 
+/* Builds the reversed, backtracking copy of a beamline for forward/backward tracking.  The copy has its own
+ * element list; beamline itself is left alone.  (Copying the LINE_LIST structure and then copying the
+ * elements into its elem pointer reversed the shared list in place, so "forward" tracking went backward
+ * too.)  Pointers into the forward line's elements, or to anything it owns, are not carried over.
+ */
+static LINE_LIST *makeBacktrackingBeamline(LINE_LIST *beamline) {
+  LINE_LIST *btBeamline;
+  ELEMENT_LIST *eptr, *eptrForward;
+
+  btBeamline = tmalloc(sizeof(*btBeamline));
+  memcpy(btBeamline, beamline, sizeof(*btBeamline));
+  btBeamline->elem = tmalloc(sizeof(*btBeamline->elem));
+  memset(btBeamline->elem, 0, sizeof(*btBeamline->elem));
+  copy_line(btBeamline->elem, beamline->elem, beamline->n_elems, 1, NULL, NULL);
+  /* also removes the empty node that copy_line() leaves at the end */
+  modify_for_backtracking(btBeamline->elem);
+
+  /* the k-th backtracking element is the forward line's (n-1-k)-th, traversed from its exit to its entrance */
+  for (eptrForward = beamline->elem; eptrForward->succ; eptrForward = eptrForward->succ)
+    ;
+  for (eptr = btBeamline->elem; eptr; eptr = eptr->succ) {
+    if (!eptrForward)
+      bombElegant("element count mismatch making backtracking beamline (chaos_map)", NULL);
+    eptr->beg_pos = eptrForward->end_pos;
+    eptr->end_pos = eptrForward->beg_pos;
+    btBeamline->elast = eptr;
+    eptrForward = eptrForward->pred;
+  }
+
+  btBeamline->ecat = btBeamline->ecat_recirc = btBeamline->elem_recirc = btBeamline->elem_twiss = NULL;
+  btBeamline->ncat_elems = btBeamline->i_recirc = btBeamline->icat_recirc = 0;
+  btBeamline->closed_orbit = NULL;
+  btBeamline->links = NULL;
+  btBeamline->pred = btBeamline->succ = NULL;
+  btBeamline->flags &= ~(BEAMLINE_CONCAT_CURRENT | BEAMLINE_CONCAT_DONE | BEAMLINE_MATRICES_NEEDED);
+  btBeamline->flags |= BEAMLINE_BACKTRACKING;
+  return btBeamline;
+}
+
+/* Frees only what makeBacktrackingBeamline() allocated; the rest belongs to the forward line */
+static void freeBacktrackingBeamline(LINE_LIST *btBeamline) {
+  if (!btBeamline)
+    return;
+  free_elements(btBeamline->elem);
+  tfree(btBeamline);
+}
+
 void setupChaosMap(
   NAMELIST_TEXT *nltext,
   RUN *run,
@@ -138,11 +185,13 @@ long doChaosMap(
 #endif
 #if SDDS_MPI_IO
   long points;
-  /* Open file here for parallel IO */
-  if (!SDDS_MPI_File_Open(SDDS_cmap.MPI_dataset, SDDS_cmap.layout.filename, SDDS_MPI_WRITE_ONLY))
-    SDDS_MPI_BOMB("SDDS_MPI_File_Open failed.", &SDDS_cmap.MPI_dataset->MPI_file);
-  if (!SDDS_MPI_WriteLayout(&SDDS_cmap))
-    SDDS_MPI_BOMB("SDDS_MPI_WriteLayout failed.", &SDDS_cmap.MPI_dataset->MPI_file);
+  /* Open file here for parallel IO, on the first step only: each later step appends a page */
+  if (!SDDS_LayoutWritten(&SDDS_cmap)) {
+    if (!SDDS_MPI_File_Open(SDDS_cmap.MPI_dataset, SDDS_cmap.layout.filename, SDDS_MPI_WRITE_ONLY))
+      SDDS_MPI_BOMB("SDDS_MPI_File_Open failed.", &SDDS_cmap.MPI_dataset->MPI_file);
+    if (!SDDS_MPI_WriteLayout(&SDDS_cmap))
+      SDDS_MPI_BOMB("SDDS_MPI_WriteLayout failed.", &SDDS_cmap.MPI_dataset->MPI_file);
+  }
 
   points = ndelta * nx * ny / n_processors;
   if (myid < (ndelta * nx * ny) % n_processors)
@@ -164,12 +213,8 @@ long doChaosMap(
     bombElegant("Must compute twiss parameters for chaos map\n", NULL);
 
   btBeamline = NULL;
-  if (forward_backward > 0) {
-    btBeamline = tmalloc(sizeof(*btBeamline));
-    memcpy(btBeamline, beamline, sizeof(*btBeamline));
-    copy_line(btBeamline->elem, beamline->elem, beamline->n_elems, 1, NULL, NULL);
-    modify_for_backtracking(btBeamline->elem);
-  }
+  if (forward_backward > 0)
+    btBeamline = makeBacktrackingBeamline(beamline);
 
 #if USE_MPI
   if (verbosity && myid == 1)
@@ -273,7 +318,7 @@ long doChaosMap(
             if (!SDDS_SetRowValues(&SDDS_cmap, SDDS_SET_BY_INDEX | SDDS_PASS_BY_VALUE, ip,
                                    IC_X, x, IC_Y, y, IC_DELTA, delta,
                                    IC_SURVIVED, survived[0] * survived[1],
-                                   IC_DF, dF, IC_LOGDF, log(dF + 1e-300),
+                                   IC_DF, dF, IC_LOGDF, log10(dF + 1e-300),
                                    -1)) {
               SDDS_SetError("Problem setting SDDS row values (doChaosMap)");
               SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
@@ -328,7 +373,7 @@ long doChaosMap(
             if (!SDDS_SetRowValues(&SDDS_cmap, SDDS_SET_BY_INDEX | SDDS_PASS_BY_VALUE, ip,
                                    IC_X, x, IC_Y, y, IC_DELTA, delta,
                                    IC_DJX, dJx, IC_DJY, dJy, IC_SURVIVED, survived[0] * survived[1] * survived[2],
-                                   IC_LOGDJX, log(fabs(dJx)), IC_LOGDJY, log(fabs(dJy)),
+                                   IC_LOGDJX, log10(fabs(dJx)), IC_LOGDJY, log10(fabs(dJy)),
                                    -1)) {
               SDDS_SetError("Problem setting SDDS row values (doChaosMap)");
               SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
@@ -357,7 +402,7 @@ long doChaosMap(
   }
 
   if (forward_backward > 0)
-    free_beamlines(btBeamline);
+    freeBacktrackingBeamline(btBeamline);
 
   if (!inhibitFileSync)
     SDDS_DoFSync(&SDDS_cmap);
