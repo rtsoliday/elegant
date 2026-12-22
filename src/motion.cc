@@ -2431,7 +2431,7 @@ void derivatives_laserModulator(double *qp, double *q, double tau) {
 
 void stochastic_laserModulator(double *q, double tau, double h) {
   LSRMDLTR *lsrMdltr;
-  double gamma, *P, p;
+  double *P, p;
   double B[3] = {0, 0, 0};
   double x, y, z, Bfactor, kuz, kuy, kux;
   double B2, delta0, delta1, irho2, factor;
@@ -2443,9 +2443,7 @@ void stochastic_laserModulator(double *q, double tau, double h) {
     return;
 
   P = q + 3;
-  p = sqr(P[0]) + sqr(P[1]) + sqr(P[2]);
-  gamma = sqrt(p + 1);
-  p = sqrt(p);
+  p = sqrt(sqr(P[0]) + sqr(P[1]) + sqr(P[2]));
 
   x = (q[0] - X_offset) / lsrMdltr->k;
   y = q[1] / lsrMdltr->k;
@@ -2481,11 +2479,13 @@ void stochastic_laserModulator(double *q, double tau, double h) {
                                lsrMdltr->tguCompFactor);
 
   B2 = sqr(B[0]) + sqr(B[1]) + sqr(B[2]);
-  /* 1/rho^2 for central momentum */
-  irho2 = B2 / sqr(gamma * me_mks * c_mks / e_mks);
+  /* 1/rho^2 for the central momentum (radCoef and isrCoef are scaled to P_central).  Formerly the
+   * particle's own gamma was used here, with (1+delta0) instead of (1+delta0)^2 below, so the loss
+   * scaled as P_central^3/p instead of p^2 and the ISR spread was off by (P_central/p)^1.5 */
+  irho2 = B2 / sqr(P_central * particleMass * c_mks / particleCharge);
   delta1 = delta0 = (p - P_central) / P_central;
   if (lsrMdltr->synchRad)
-    delta1 -= radCoef * (1 + delta0) * irho2 * h;
+    delta1 -= radCoef * sqr(1 + delta0) * irho2 * h;
   if (lsrMdltr->isr)
     delta1 += isrCoef * sqr(1 + delta0) * pow(irho2, 0.75) * sqrt(h) * gauss_rn_lim(0.0, 1.0, 3.0, random_2);
 
