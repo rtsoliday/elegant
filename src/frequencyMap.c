@@ -60,6 +60,12 @@ static SDDS_DEFINITION parameter_definition[N_PARAMETERS] = {
 
 static SDDS_DATASET SDDS_fmap;
 
+/* The s column (m/pass): the path length per pass.  A tune-tracking interval of "turns" samples tracks
+ * turns-1 passes, from the starting coordinates (sample 0) to the ending ones (the last sample). */
+static double frequencyMapPathPerPass(double sEnd, double sStart, long turns) {
+  return turns > 1 ? (sEnd - sStart) / (turns - 1) : 0.0;
+}
+
 #if defined(HAVE_GPU)
 static long doFrequencyMapBatched(RUN *run, VARY *control,
                                   double *referenceCoord,
@@ -200,6 +206,8 @@ static long doFrequencyMapBatched(RUN *run, VARY *control,
         secondStartingCoord[secondSlot] = endingCoord[ip];
         secondIndex[secondSlot++] = ip;
       }
+      /* the second interval continues each particle's tracking run under a new ID: it keeps its rf reference */
+      rfcaRemapTuneReferences(secondIndex, secondParticles);
 #if defined(_OPENMP)
       /* The surviving-particle interval has its own persistent worker team. */
 #  pragma omp parallel if(gpuOmpTrackingEnabled(secondParticles)) num_threads(gpuGetOmpTrackingThreads())
@@ -211,7 +219,7 @@ static long doFrequencyMapBatched(RUN *run, VARY *control,
         activeSecondTune, activeSecondAmplitude, beamline->matrix, beamline,
         run, secondStartingCoord, NULL, NULL, NULL, secondParticles, turns,
         turns, NULL, activeSecondValid, NULL, NULL, NULL, 1, 1,
-        CTFT_INCLUDE_X | CTFT_INCLUDE_Y);
+        CTFT_INCLUDE_X | CTFT_INCLUDE_Y | CTFT_CONTINUE);
 #if defined(_OPENMP)
         }
       }
@@ -244,7 +252,7 @@ static long doFrequencyMapBatched(RUN *run, VARY *control,
           IC_X, gridX[ip], IC_Y, gridY[ip], IC_DELTA, gridDelta[ip],
           IC_NUX, firstValid[ip] ? firstTune[2 * ip] : -1.0,
           IC_NUY, firstValid[ip] ? firstTune[2 * ip + 1] : -1.0,
-          IC_S, firstSurvived[ip] ? endingCoord[ip][4] / turns : 0.0,
+          IC_S, firstSurvived[ip] ? frequencyMapPathPerPass(endingCoord[ip][4], startingCoord[ip][4], turns) : 0.0,
           -1)) {
       SDDS_SetError("Problem setting SDDS row values "
                     "(doFrequencyMapBatched)");
@@ -513,7 +521,8 @@ long doFrequencyMap(
                                  IC_X, x, IC_Y, y, IC_DELTA, delta,
                                  IC_NUX, firstTune[0],
                                  IC_NUY, firstTune[1],
-                                 IC_S, endingCoord[4] / turns,
+                                 /* a lost particle leaves endingCoord zeroed: s=0, as before */
+                                 IC_S, endingCoord[4] == 0 ? 0.0 : frequencyMapPathPerPass(endingCoord[4], startingCoord[4], turns),
                                  -1)) {
             SDDS_SetError("Problem setting SDDS row values (doFrequencyMap)");
             SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
@@ -536,7 +545,7 @@ long doFrequencyMap(
                                             beamline->matrix, beamline, run,
                                             startingCoord, 0.0, 0.0, 0.0, turns, turns,
                                             endingCoord, NULL, NULL, 1, 1,
-                                            CTFT_INCLUDE_X | CTFT_INCLUDE_Y) ||
+                                            CTFT_INCLUDE_X | CTFT_INCLUDE_Y | CTFT_CONTINUE) ||
                   secondTune[0] > 1.0 || secondTune[0] < 0 || secondTune[1] > 1.0 || secondTune[1] < 0) {
                 if (verbosity && !USE_MPI)
                   printf("Problem with particle %ld tune determination\n", ip);

@@ -857,6 +857,18 @@ void SDDS_HistogramSetup(HISTOGRAM *histogram, char *filename, long mode, long l
 #endif
 }
 
+/* The WATCH reference time counts whole passes from the start of tracking, i.e., laboratory time, while
+ * particle times have had the time removed by CHANGE_T=1 on an rf cavity subtracted (banked in the tracking
+ * clock).  Shift the reference into the same reduced frame so that dt/dCt (and PassCentralTime, so that
+ * t = PassCentralTime + dt still holds) are correct under CHANGE_T.  Exactly t0 when no time was removed.
+ * The removed time and t0 are both about pass*T0, so the difference is formed with little cancellation. */
+static double watchReducedReferenceTime(double t0) {
+  CLOCK_DD removed = trackingClockChangeTValue();
+  if (removed.hi == 0 && removed.lo == 0)
+    return t0;
+  return (t0 - removed.hi) - removed.lo;
+}
+
 void dump_watch_particles(WATCH *watch, long step, long pass, double **particle, int64_t particles,
                           double Po, double length, double mp_charge, double z, int64_t slotsPerBunch) {
   int64_t i, row, count;
@@ -891,6 +903,7 @@ void dump_watch_particles(WATCH *watch, long step, long pass, double **particle,
   watch->t0Last = t0;
   watch->t0LastError = t0Error;
   watch->passLast = pass;
+  t0 = watchReducedReferenceTime(t0);
 
   if (!(pass >= watch->start_pass && (pass - watch->start_pass) % watch->interval == 0 &&
         (watch->end_pass < 0 || pass <= watch->end_pass))) {
@@ -1115,6 +1128,7 @@ void dump_watch_parameters(WATCH *watch, long step, long pass, long n_passes, do
   watch->t0Last = tc0;
   watch->t0LastError = tc0Error;
   watch->passLast = pass;
+  tc0 = watchReducedReferenceTime(tc0);
 
   if (!(pass >= watch->start_pass && (pass - watch->start_pass) % watch->interval == 0 &&
         (watch->end_pass < 0 || pass <= watch->end_pass))) {
@@ -1685,7 +1699,7 @@ void dump_particle_histogram(HISTOGRAM *histogram, long step, long pass, double 
     }
   }
 
-  t0 = pass * length * sqrt(Po * Po + 1) / (c_mks * (Po + 1e-32));
+  t0 = watchReducedReferenceTime(pass * length * sqrt(Po * Po + 1) / (c_mks * (Po + 1e-32)));
 
 #ifdef HAVE_GPU
   if (useGpu) {

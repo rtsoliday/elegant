@@ -39,6 +39,18 @@ long ramped_rf_cavity(
 #ifdef HAVE_GPU
   long onGpu = getElementOnGpu();
 #endif
+  RAMPRF ramprfCopy;
+  short nestedCopy = 0;
+
+  /* a nested tracking call (see trackingIsNested()) leaves the cavity as the outer run has it, including its
+     accumulated time Ts: it works on a private copy and sets no phase reference */
+  if (trackingIsNested()) {
+    if (ramprf->phase_reference == 0)
+      ramprf->phase_reference = unused_phase_reference();
+    ramprfCopy = *ramprf;
+    ramprf = &ramprfCopy;
+    nestedCopy = 1;
+  }
 
   log_entry("ramped_rf_cavity");
 
@@ -119,7 +131,9 @@ long ramped_rf_cavity(
      deliberately keeps using the offset-free t0 (=Ts), which tracks the
      particle time part[][4]/(c*beta) also carried without the macro offset, so
      omega*(t-t0) stays small and free of macro-scale rounding error. */
-  tLookup = t0 + trackingClockOffset();
+  /* Ts accumulates the central particle's path length, so it is already laboratory time and must not
+     add the time CHANGE_T=1 removed from the particle coordinates; add only the step offset. */
+  tLookup = t0 + trackingClockOffsetExcludingChangeT();
 
   /* find position within voltage and phase ramp arrays */
   i_volt = find_nearby_array_entry(ramprf->t_Vf, ramprf->n_Vpts, tLookup);
@@ -143,6 +157,8 @@ long ramped_rf_cavity(
 
     switch (get_phase_reference(&phase, ramprf->phase_reference)) {
     case REF_PHASE_RETURNED:
+      /* the CHANGE_T clock when the shared fiducial phase was set */
+      get_phase_reference_clock(ramprf->phase_reference, &ramprf->clockMark);
       break;
     case REF_PHASE_NOT_SET:
     case REF_PHASE_NONEXISTENT:
@@ -158,8 +174,13 @@ long ramped_rf_cavity(
         t0 = findFiducialTime(part, np, zEnd - length, length / 2, P_central, mode);
         ramprf->phase_fiducial = -omega * t0;
         ramprf->fiducial_seen = 1;
+        ramprf->clockMark = trackingClockChangeTValue();
       }
-      set_phase_reference(ramprf->phase_reference, phase = ramprf->phase_fiducial);
+      phase = ramprf->phase_fiducial;
+      if (!nestedCopy) {
+        set_phase_reference(ramprf->phase_reference, phase);
+        set_phase_reference_clock(ramprf->phase_reference, ramprf->clockMark);
+      }
       break;
     default:
       bombElegant("unknown return value from get_phase_reference()", NULL);
@@ -172,6 +193,11 @@ long ramped_rf_cavity(
   }
 
   phase += ramprf->phase * PI / 180.0;
+  /* At fixed frequency, add back the phase of the time removed by CHANGE_T=1 on another cavity since
+   * fiducialization (exactly zero if none).  With PHASE_WAVEFORM/FREQ_WAVEFORM the frequency varies,
+   * so no correction is made; do_tracking warns about that combination. */
+  if (fixed_freq)
+    phase += trackingClockChangeTPhaseSince(omega, ramprf->clockMark);
 
 #ifdef DEBUG
   if (!debugInitialized) {

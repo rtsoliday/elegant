@@ -239,6 +239,7 @@ void add_element_links(ELEMENT_LINKS *links, NAMELIST_TEXT *nltext, LINE_LIST *b
       fflush(stdout);
       exitElegant(1);
     }
+    forbidChangeTModification("link_elements", t_context, links->target_param[n_links]);
     n_targets = 1;
     while ((t_context = find_element(target, &t_context, beamline->elem))) {
       if (target_occurence<=0 || t_context->occurence==target_occurence) {

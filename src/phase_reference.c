@@ -17,11 +17,14 @@
 
 /* flag bit values */
 #define FL_REF_PHASE_SET 1
+#define FL_REF_OMEGA_SET 2 /* omega was given with set_phase_reference_omega() */
 
 struct phase_reference {
   long ref_number;
   long flags;
   double phase;
+  CLOCK_DD clockMark; /* CHANGE_T clock when the phase was set (see trackingClockChangeTValue) */
+  double omega;       /* angular frequency that defines the phase (valid if FL_REF_OMEGA_SET) */
 } *reference = NULL;
 static long n_references = 0;
 
@@ -89,6 +92,8 @@ long set_phase_reference(
   for (i = 0; i < n_references; i++) {
     if (reference[i].ref_number == phase_ref_number) {
       reference[i].phase = phase;
+      reference[i].clockMark = trackingClockChangeTValue();
+      reference[i].omega = 0;
       reference[i].flags = FL_REF_PHASE_SET;
 #ifdef DEBUG
       printf("existing phase reference set\n");
@@ -103,6 +108,8 @@ long set_phase_reference(
   reference = trealloc(reference, sizeof(*reference) * (++n_references));
   reference[i].ref_number = phase_ref_number;
   reference[i].phase = phase;
+  reference[i].clockMark = trackingClockChangeTValue();
+  reference[i].omega = 0;
   reference[i].flags = FL_REF_PHASE_SET;
 #ifdef DEBUG
   printf("new phase reference set\n");
@@ -110,6 +117,65 @@ long set_phase_reference(
 #endif
   log_exit("set_phase_reference");
   return (1);
+}
+
+/* Override the CHANGE_T clock mark recorded by set_phase_reference(), for an element that re-asserts
+ * a fiducial phase it established earlier (e.g., in a previous step). */
+void set_phase_reference_clock(long phase_ref_number, CLOCK_DD clockMark) {
+  long i;
+  if (phase_ref_number == 0)
+    return;
+  for (i = 0; i < n_references; i++)
+    if (reference[i].ref_number == phase_ref_number) {
+      reference[i].clockMark = clockMark;
+      return;
+    }
+}
+
+/* Record the angular frequency at which an rf element set the reference phase (phase = -omega*t0), so that
+ * an element sharing the reference can correct for time removed by CHANGE_T before the phase was set (see
+ * changeTFiducialMarkPhase() in simple_rfca.c).  set_phase_reference() clears it. */
+void set_phase_reference_omega(long phase_ref_number, double omega) {
+  long i;
+  if (phase_ref_number == 0)
+    return;
+  for (i = 0; i < n_references; i++)
+    if (reference[i].ref_number == phase_ref_number) {
+      reference[i].omega = omega;
+      reference[i].flags |= FL_REF_OMEGA_SET;
+      return;
+    }
+}
+
+/* Returns 1 and the angular frequency if the reference phase is set and its frequency was given, else 0
+ * (the reference was set by an element that doesn't record its frequency). */
+long get_phase_reference_omega(long phase_ref_number, double *omega) {
+  long i;
+  if (phase_ref_number == 0)
+    return 0;
+  for (i = 0; i < n_references; i++)
+    if (reference[i].ref_number == phase_ref_number) {
+      if (!(reference[i].flags & FL_REF_PHASE_SET) || !(reference[i].flags & FL_REF_OMEGA_SET))
+        return 0;
+      *omega = reference[i].omega;
+      return 1;
+    }
+  return 0;
+}
+
+/* Returns 1 and the CHANGE_T clock mark if the reference phase is set, else 0. */
+long get_phase_reference_clock(long phase_ref_number, CLOCK_DD *clockMark) {
+  long i;
+  if (phase_ref_number == 0)
+    return 0;
+  for (i = 0; i < n_references; i++)
+    if (reference[i].ref_number == phase_ref_number) {
+      if (!(reference[i].flags & FL_REF_PHASE_SET))
+        return 0;
+      *clockMark = reference[i].clockMark;
+      return 1;
+    }
+  return 0;
 }
 
 void delete_phase_references(void) {

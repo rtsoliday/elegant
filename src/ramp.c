@@ -117,6 +117,7 @@ void addRampElements(RAMP_DATA *rampData, NAMELIST_TEXT *nltext, LINE_LIST *beam
       fflush(stdout);
       exitElegant(1);
     }
+    forbidChangeTModification("ramp_elements", context, rampData->parameterNumber[n_items]);
 
     if (record
 #if USE_MPI

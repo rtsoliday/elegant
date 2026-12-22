@@ -753,7 +753,7 @@ long track_beam(
   p_central = run->p_central;
 
 #ifdef DEBUG
-  flags &= !SILENT_RUNNING;
+  flags &= ~SILENT_RUNNING; /* show the progress messages; keep the other flags */
 #  if USE_MPI
   printf("parallelStatus = %d, partOnMaster = %d, distributedBeam = %ld, independentRunPerRank = %ld\n",
          parallelStatus, partOnMaster, distributedBeam, independentRunPerRank);
@@ -809,7 +809,7 @@ long track_beam(
                        NULL, run, control->i_step,
                        (!(run->centroid || run->bpmCentroid || run->sigma) ? FINAL_SUMS_ONLY : (!run->sigma ? CENTROID_SUMS_ONLY : 0)) |
                          ((control->fiducial_flag | flags) &
-                          (LINEAR_CHROMATIC_MATRIX + LONGITUDINAL_RING_ONLY + FIRST_BEAM_IS_FIDUCIAL + SILENT_RUNNING + FIDUCIAL_BEAM_SEEN + RESTRICT_FIDUCIALIZATION + PRECORRECTION_BEAM + IBS_ONLY_TRACKING + RESET_RF_FOR_EACH_STEP + OPTIMIZING)) |
+                          (LINEAR_CHROMATIC_MATRIX + LONGITUDINAL_RING_ONLY + FIRST_BEAM_IS_FIDUCIAL + SILENT_RUNNING + FIDUCIAL_BEAM_SEEN + RESTRICT_FIDUCIALIZATION + PRECORRECTION_BEAM + IBS_ONLY_TRACKING + RESET_RF_FOR_EACH_STEP + OPTIMIZING + TRACK_COMMAND)) |
                          ALLOW_MPI_ABORT_TRACKING,
                        firstIsFiducial && control->i_step == 1 ? 1 : control->n_passes,
                        0, &(output->sasefel), &(output->sliceAnalysis),

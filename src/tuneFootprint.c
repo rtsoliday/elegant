@@ -510,7 +510,7 @@ static long batchTuneFootprintDelta(RUN *run, double *referenceCoord,
       secondTune, secondAmplitude, beamline->matrix, beamline, run,
       endingCoord, xAmplitude, yAmplitude, deltaOffset, nBatch, turns, turns,
       secondEndingCoord, secondValid, NULL, NULL, NULL, 1, 1,
-      CTFT_INCLUDE_X | CTFT_INCLUDE_Y);
+      CTFT_INCLUDE_X | CTFT_INCLUDE_Y | CTFT_CONTINUE);
   }
   if (programBeamline)
     gpu_batched_tune_tracking_set_cpu_only(0);
@@ -669,7 +669,7 @@ static long batchTuneFootprintXy(RUN *run, double *referenceCoord,
       secondTune, secondAmplitude, beamline->matrix, beamline, run,
       endingCoord, xAmplitude, yAmplitude, deltaOffset, points, turns, turns,
       secondEndingCoord, secondValid, NULL, NULL, NULL, 1, 1,
-      CTFT_INCLUDE_X | CTFT_INCLUDE_Y);
+      CTFT_INCLUDE_X | CTFT_INCLUDE_Y | CTFT_CONTINUE);
   }
   if (programBeamline)
     gpu_batched_tune_tracking_set_cpu_only(0);
@@ -976,7 +976,7 @@ long doTuneFootprint(
             if (!computeTunesFromTracking(secondTune, secondAmplitude,
                                           beamline->matrix, beamline, run,
                                           startingCoord, 0.0, 0.0, 0.0, turns, turns,
-                                          endingCoord, NULL, NULL, 1, 1, ctftFlags) ||
+                                          endingCoord, NULL, NULL, 1, 1, ctftFlags | CTFT_CONTINUE) ||
                 (ctftFlags & CTFT_INCLUDE_X && (secondTune[0] > 1.0 || secondTune[0] < 0)) ||
                 (ctftFlags & CTFT_INCLUDE_Y && (secondTune[1] > 1.0 || secondTune[1] < 0))) {
               lost = 1;
@@ -1158,7 +1158,7 @@ deltaTuneTrackingDone:
             if (!computeTunesFromTracking(secondTune, secondAmplitude,
                                           beamline->matrix, beamline, run,
                                           startingCoord, 0.0, 0.0, 0.0, turns, turns,
-                                          endingCoord, NULL, NULL, 1, 1, ctftFlags) ||
+                                          endingCoord, NULL, NULL, 1, 1, ctftFlags | CTFT_CONTINUE) ||
                 secondTune[0] > 1.0 || secondTune[0] < 0 || secondTune[1] > 1.0 || secondTune[1] < 0) {
               lost = 1;
             }

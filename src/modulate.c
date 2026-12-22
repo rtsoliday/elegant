@@ -269,6 +269,7 @@ void addModulationElements(MODULATION_DATA *modData, NAMELIST_TEXT *nltext, LINE
       fflush(stdout);
       exitElegant(1);
     }
+    forbidChangeTModification("modulate_elements", context, modData->parameterNumber[n_items]);
 
     if (record
 #if USE_MPI

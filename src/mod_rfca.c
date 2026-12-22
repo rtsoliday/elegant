@@ -24,7 +24,7 @@ long modulated_rf_cavity(double **part, int64_t np, MODRF *modrf, double P_centr
   int64_t ip;
   double amPhase, pmPhase;
   double P, gamma, dgamma, phase, length, volt;
-  double *coord, t, t0, omega0, omega, beta_i, tau, dt, tAve = 0;
+  double *coord, t, t0, omega0, omega, beta_i, tau, dt, tAve = 0, dtLab, tAveLab, clockSince;
 #ifdef DEBUG
   static SDDS_TABLE debugTable;
   static long debugInitialized, debugCount = 0, debugLength;
@@ -38,8 +38,20 @@ long modulated_rf_cavity(double **part, int64_t np, MODRF *modrf, double P_centr
 #ifdef HAVE_GPU
   long onGpu = getElementOnGpu();
 #endif
+  MODRF modrfCopy;
+  short nestedCopy = 0;
 
   log_entry("modulated_rf_cavity");
+
+  /* a nested tracking call (see trackingIsNested()) leaves the cavity as the outer run has it: it works on a
+     private copy and sets no phase reference */
+  if (trackingIsNested()) {
+    if (modrf->phase_reference == 0)
+      modrf->phase_reference = unused_phase_reference();
+    modrfCopy = *modrf;
+    modrf = &modrfCopy;
+    nestedCopy = 1;
+  }
 
   if (modrf->freq < 1e3 && modrf->freq)
     printWarningForTracking("MODRF frequency is less than 1kHz", "This may be an error. Check manual for units.");
@@ -143,6 +155,8 @@ long modulated_rf_cavity(double **part, int64_t np, MODRF *modrf, double P_centr
 
   switch (get_phase_reference(&phase, modrf->phase_reference)) {
   case REF_PHASE_RETURNED:
+    /* the CHANGE_T clock when the shared fiducial phase was set */
+    get_phase_reference_clock(modrf->phase_reference, &modrf->clockMark);
     break;
   case REF_PHASE_NOT_SET:
   case REF_PHASE_NONEXISTENT:
@@ -161,8 +175,13 @@ long modulated_rf_cavity(double **part, int64_t np, MODRF *modrf, double P_centr
         t0 = findFiducialTime(part, np, zEnd - length, length / 2, P_central, mode);
       modrf->phase_fiducial = -omega0 * t0;
       modrf->fiducial_seen = 1;
+      modrf->clockMark = trackingClockChangeTValue();
     }
-    set_phase_reference(modrf->phase_reference, phase = modrf->phase_fiducial);
+    phase = modrf->phase_fiducial;
+    if (!nestedCopy) {
+      set_phase_reference(modrf->phase_reference, phase);
+      set_phase_reference_clock(modrf->phase_reference, modrf->clockMark);
+    }
     break;
   default:
     bombElegant("unknown return value from get_phase_reference()", NULL);
@@ -212,25 +231,37 @@ long modulated_rf_cavity(double **part, int64_t np, MODRF *modrf, double P_centr
 #endif
 
   dt = tAve - t0;
-  if ((modrf->startTime >= 0 && tAve < modrf->startTime) || (modrf->endTime >= 0 && tAve > modrf->endTime)) {
+  /* CHANGE_T=1 on another cavity removes whole periods of its rf from the particle times.  The
+   * modulation, its start and end times, and the fill time run on laboratory time, so add back the
+   * time removed (since fiducialization for dt).  The carrier phase omega0*dt keeps the reduced time
+   * and is compensated below with the phase of the removed time at omega0, computed modulo 2*PI.
+   * All corrections are exactly zero when no time has been removed. */
+  clockSince = trackingClockChangeTSince(modrf->clockMark);
+  dtLab = dt + clockSince;
+  {
+    CLOCK_DD removed = trackingClockChangeTValue();
+    tAveLab = tAve + (removed.hi + removed.lo);
+  }
+  if ((modrf->startTime >= 0 && tAveLab < modrf->startTime) || (modrf->endTime >= 0 && tAveLab > modrf->endTime)) {
     pmPhase = 0;
     phase = PI / 180 * modrf->phase + omega0 * dt;
     omega = omega0;
     amPhase = 0;
     volt = modrf->volt / (1e6 * particleMassMV * particleRelSign);
   } else {
-    pmPhase = modrf->pmFreq * PIx2 * (dt-modrf->startTime) + modrf->pmPhase * PI / 180;
+    pmPhase = modrf->pmFreq * PIx2 * (dtLab-modrf->startTime) + modrf->pmPhase * PI / 180;
     phase = PI / 180 * (modrf->phase + modrf->pmOffset +
-			modrf->pmMag * sin(pmPhase) * exp(-modrf->pmDecay * (dt-modrf->startTime)))
+			modrf->pmMag * sin(pmPhase) * exp(-modrf->pmDecay * (dtLab-modrf->startTime)))
 			+ omega0 * dt;
     if (modrf->pmMag)
       omega = omega0 + PIx2 * modrf->pmFreq * (PI / 180 * modrf->pmMag) * cos(pmPhase);
     else
       omega = omega0;
-    amPhase = modrf->amFreq * PIx2 * (dt-modrf->startTime) + modrf->amPhase * PI / 180;
+    amPhase = modrf->amFreq * PIx2 * (dtLab-modrf->startTime) + modrf->amPhase * PI / 180;
     volt = modrf->volt / (1e6 * particleMassMV * particleRelSign) *
-      (1 + modrf->amOffset + modrf->amMag * sin(amPhase) * exp(-modrf->amDecay * (dt-modrf->startTime)));
+      (1 + modrf->amOffset + modrf->amMag * sin(amPhase) * exp(-modrf->amDecay * (dtLab-modrf->startTime)));
   }
+  phase += trackingClockChangeTPhaseSince(omega0, modrf->clockMark);
 
 #if USE_MPI
   if (myid==0) {
@@ -276,7 +307,7 @@ long modulated_rf_cavity(double **part, int64_t np, MODRF *modrf, double P_centr
 #endif
   
   if ((tau = modrf->Q / omega0))
-    volt *= sqrt(1 - exp(-dt / tau));
+    volt *= sqrt(1 - exp(-dtLab / tau));
   
 #ifdef HAVE_GPU
   if (onGpu) {
