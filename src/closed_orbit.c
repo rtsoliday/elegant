@@ -117,6 +117,13 @@ long setup_closed_orbit(NAMELIST_TEXT *nltext, RUN *run, LINE_LIST *beamline) {
     bombElegant("fixed_length must be 0 (vary RF frequency), 1 (vary energy, momentum secant), or 2 (full 6-D closed orbit).", NULL);
   if (fixed_length == 1 && checkChangeT(beamline))
     bombElegant("change_t is nonzero on one or more RF cavities. This is incompatible with fixed_length=1 orbit computations.", NULL);
+  /* These parameters have been ignored since r23840 (2017); see run_closed_orbit(). */
+  if (start_from_centroid)
+    printWarning("closed_orbit: start_from_centroid is ignored.",
+                 "The closed orbit does not use the beam; for fixed_length=0 it is computed for zero momentum offset.");
+  if (start_from_dp_centroid)
+    printWarning("closed_orbit: start_from_dp_centroid is ignored.",
+                 "The closed orbit does not use the beam; for fixed_length=0 it is computed for zero momentum offset.");
 
   log_exit("setup_closed_orbit");
   return 1 + immediate;
@@ -744,9 +751,11 @@ long find_closed_orbit(TRAJECTORY *clorb, double clorb_acc, double clorb_acc_req
       bad_orbit = 0;
       for (turn = 0; turn < labs(n_turns); turn++) {
         n_part = 1;
+        /* the turns are one tracking run of the particle: each after the first continues it */
         if (do_tracking(NULL, one_part, n_part, NULL, beamline, &p, (double **)NULL, (BEAM_SUMS **)NULL, (long *)NULL,
                         (TRAJECTORY *)NULL, run, 0,
-                        CLOSED_ORBIT_TRACKING + TEST_PARTICLES + TIME_DEPENDENCE_OFF + (start_from_recirc ? BEGIN_AT_RECIRC : 0),
+                        CLOSED_ORBIT_TRACKING + TEST_PARTICLES + TIME_DEPENDENCE_OFF + (start_from_recirc ? BEGIN_AT_RECIRC : 0) +
+                          (turn > 0 ? CONTINUE_TRACKING_RUN : 0),
                         1, 0, NULL, NULL, NULL, NULL, NULL)) {
           for (i = 0; i < 4; i++)
             buffer[i] += one_part[0][i];
