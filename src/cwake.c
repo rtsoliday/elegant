@@ -280,6 +280,7 @@ void track_through_cwake(double **part0, long np0, CWAKE *cw, double *PoInput,
 #endif
 
     for (iBucket = 0; iBucket < nBuckets; iBucket++) {
+      tmean = 0;
       if (cw->bunchedBeamMode &&
           ((cw->startBunch >= 0 && iBucket < cw->startBunch) ||
            (cw->endBunch   >= 0 && iBucket > cw->endBunch)))
@@ -292,8 +293,14 @@ void track_through_cwake(double **part0, long np0, CWAKE *cw, double *PoInput,
         pbin = trealloc(pbin, sizeof(*pbin) * (max_np = np));
         if (needTransverse)
           pz = trealloc(pz, sizeof(*pz) * np);
-        compute_average(&tmean, time, np);
       } else {
+#if USE_MPI
+        /* With a distributed beam a worker with none of this bucket's particles does not skip it: as in
+         * ZLONGIT, it makes the same collective calls below with np=0 */
+        if (isSlave && distributedBeam)
+          np = npBucket ? npBucket[iBucket] : 0;
+        else
+#endif
         if ((np = npBucket[iBucket]) == 0)
           continue;
         if (np > max_np) {
@@ -306,21 +313,34 @@ void track_through_cwake(double **part0, long np0, CWAKE *cw, double *PoInput,
             pz = trealloc(pz, sizeof(*pz) * np);
           max_np = np;
         }
-        for (ip = 0, tmean = 0; ip < np; ip++) {
+        for (ip = 0; ip < np; ip++) {
           time[ip] = time0[ipBucket[iBucket][ip]];
-          tmean += time[ip];
           memcpy(part[ip], part0[ipBucket[iBucket][ip]],
                  sizeof(double) * totalPropertiesPerParticle);
         }
-        if (np > 0) tmean /= np;
       }
 
       tmax = -(tmin = DBL_MAX);
-      find_min_max(&tmin, &tmax, time, np);
 #if USE_MPI
-      if (isSlave && distributedBeam)
-        find_global_min_max(&tmin, &tmax, np, workers);
+      /* a distributed worker with none of this bucket's particles keeps the sentinels (time may be NULL);
+       * find_global_min_max() ignores its values */
+      if (!(isSlave && distributedBeam) || np)
 #endif
+        find_min_max(&tmin, &tmax, time, np);
+#if USE_MPI
+      if (isSlave && distributedBeam) {
+        find_global_min_max(&tmin, &tmax, np, workers);
+        /* Every worker gets here for every bucket in range.  A bucket empty on all workers gives
+         * tmin>tmax on all of them alike and is skipped.  Otherwise, with N_BINS, take the bucket's
+         * mean time over all workers (as ZLONGIT does), so that every worker bins on the same grid. */
+        if (tmin > tmax)
+          continue;
+        if (cw->n_bins)
+          tmean = computeAverage_p(time, np, workers);
+      } else
+#endif
+      if (np)
+        compute_average(&tmean, time, np);
 
       if (isSlave || !distributedBeam) {
         if ((tmax - tmin) > (cw->t[cw->wakePoints - 1] - cw->t[0])) {

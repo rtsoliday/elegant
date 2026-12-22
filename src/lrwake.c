@@ -201,14 +201,15 @@ void index_bunch_assignments(double **part, int64_t np, long idSlotsPerBunch, do
 
 #ifdef DEBUG
   printf("%ld bunches found (1)\n", *nBunches);
-  printf("npBunch = %x\n", npBunch);
-  printf("*npBunch = %x\n", *npBunch);
+  printf("npBunch = %p\n", (void *)npBunch);
+  printf("*npBunch = %p\n", npBunch ? (void *)*npBunch : (void *)0);
   fflush(stdout);
 #if USE_MPI
   if (!partOnMaster || myid == 0) {
 #endif
-    for (ib = 0; ib < *nBunches; ib++)
-      printf("npBunch[%ld] = %" PRId64 "\n", ib, (*npBunch)[ib]);
+    if (npBunch)
+      for (ib = 0; ib < *nBunches; ib++)
+        printf("npBunch[%ld] = %" PRId64 "\n", ib, *npBunch ? (*npBunch)[ib] : (int64_t)0);
     fflush(stdout);
 #if USE_MPI
   }
