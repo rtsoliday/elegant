@@ -1121,8 +1121,10 @@ void switchLgbendPlane(double **particle, int64_t n_part, double dx, double alph
     s = coord[0] * tan_alpha / (1 - coord[1] * tan_alpha);
     coord[0] = (coord[0] + coord[1] * s) / cos_alpha;
     coord[2] = (coord[2] + coord[3] * s);
-    coord[4] += s;
+    /* s is the axial (old-z) distance to the new plane; the path along the straight flight is s*d,
+       with d from the slopes before they are rotated */
     d = sqrt(1 + sqr(coord[1]) + sqr(coord[3]));
+    coord[4] += s * d;
     qx0 = coord[1] * (1 + coord[5]) / d;
     qy0 = coord[3] * (1 + coord[5]) / d;
     qz0 = (1 + coord[5]) / d;
