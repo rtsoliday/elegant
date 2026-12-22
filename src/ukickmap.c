@@ -152,8 +152,10 @@ long trackUndulatorKickMap(
         /* 2. apply the kicks 
          * use interpolation to get dxpFactor and dypFactor 
          */
+        /* The kick is applied at the slice center, dist + length/2 from the entrance, which is where the
+         * yawed device's transverse offset must be evaluated (dist alone sampled half a slice upstream) */
         if (!interpolateUndulatorKickMap(&dxpFactor, &dypFactor, map,
-                                         coord[0] - dist * tan_yaw + yawOffset, coord[2])) {
+                                         coord[0] - (dist + length / 2) * tan_yaw + yawOffset, coord[2])) {
           /* particle is lost */
           swapParticles(particle[ip], particle[iTop]);
           if (accepted)
@@ -176,18 +178,20 @@ long trackUndulatorKickMap(
           coord[0] += coord[1] * length / 2.0;
           coord[2] += coord[3] * length / 2.0;
           coord[4] += length / 2.0 * sqrt(1 + sqr(coord[1]) + sqr(coord[3]));
-        }
 
-        /* 3. Optionally apply synchrotron radiation kicks */
-        if (radCoef || isrCoef) {
-          delta = coord[5];
-          deltaFactor = ipow2(1 + delta);
-          if (radCoef)
-            coord[5] -= radCoef * I2 * deltaFactor;
-          if (isrCoef)
-            coord[5] += isrCoef * sqrtI3 * deltaFactor * gauss_rn_lim(0.0, 1.0, 3.0, random_2);
-          if (sxpCoef && sqrtBeta)
-            coord[1] += sxpCoef * sqrtI5 * (1 + delta) / sqrtBeta * gauss_rn_lim(0.0, 1.0, 3.0, random_2);
+          /* 4. Optionally apply synchrotron radiation kicks.  Only a surviving particle radiates: after a loss,
+           * coord points to the slot now holding the particle swapped in from the end of the array (or, if
+           * none, to the lost particle, whose coord[5] is by then its absolute momentum). */
+          if (radCoef || isrCoef) {
+            delta = coord[5];
+            deltaFactor = ipow2(1 + delta);
+            if (radCoef)
+              coord[5] -= radCoef * I2 * deltaFactor;
+            if (isrCoef)
+              coord[5] += isrCoef * sqrtI3 * deltaFactor * gauss_rn_lim(0.0, 1.0, 3.0, random_2);
+            if (sxpCoef && sqrtBeta)
+              coord[1] += sxpCoef * sqrtI5 * (1 + delta) / sqrtBeta * gauss_rn_lim(0.0, 1.0, 3.0, random_2);
+          }
         }
       }
     }
