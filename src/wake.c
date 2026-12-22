@@ -124,13 +124,14 @@ void track_through_wake(double **part0, int64_t np0, WAKE *wakeData, double *PoI
       printf("%ld buckets\n", nBuckets);
       fflush(stdout);
       for (iBucket = 0; iBucket < nBuckets; iBucket++) {
-        printf("bucket %ld: %" PRId64 " particles\n", iBucket, npBucket[iBucket]);
+        printf("bucket %ld: %" PRId64 " particles\n", iBucket, npBucket ? npBucket[iBucket] : (int64_t)0);
         fflush(stdout);
       }
     }
 #endif
 
     for (iBucket = 0; iBucket < nBuckets; iBucket++) {
+      tmean = 0;
       if (wakeData->bunchedBeamMode && 
           ((wakeData->startBunch>=0 && iBucket<wakeData->startBunch) ||
            (wakeData->endBunch>=0 && iBucket>wakeData->endBunch)))
@@ -140,8 +141,14 @@ void track_through_wake(double **part0, int64_t np0, WAKE *wakeData, double *PoI
         part = part0;
         np = np0;
         pbin = trealloc(pbin, sizeof(*pbin) * (max_np = np));
-        compute_average(&tmean, time, np);
       } else {
+#if USE_MPI
+        /* With a distributed beam a worker with none of this bucket's particles does not skip it: as in
+         * ZLONGIT, it makes the same collective calls below with np=0 */
+        if (isSlave && distributedBeam)
+          np = npBucket ? npBucket[iBucket] : 0;
+        else
+#endif
         if ((np = npBucket[iBucket]) == 0)
           continue;
 #ifdef DEBUG
@@ -156,17 +163,19 @@ void track_through_wake(double **part0, int64_t np0, WAKE *wakeData, double *PoI
           pbin = trealloc(pbin, sizeof(*pbin) * np);
           max_np = np;
         }
-        for (ip = tmean = 0; ip < np; ip++) {
+        for (ip = 0; ip < np; ip++) {
           time[ip] = time0[ipBucket[iBucket][ip]];
-          tmean += time[ip];
           memcpy(part[ip], part0[ipBucket[iBucket][ip]], sizeof(double) * totalPropertiesPerParticle);
         }
-        if (np > 0)
-          tmean /= np;
       }
 
       tmax = -(tmin = DBL_MAX);
-      find_min_max(&tmin, &tmax, time, np);
+#if USE_MPI
+      /* a distributed worker with none of this bucket's particles keeps the sentinels (time may be NULL);
+       * find_global_min_max() ignores its values */
+      if (!(isSlave && distributedBeam) || np)
+#endif
+        find_min_max(&tmin, &tmax, time, np);
 #ifdef DEBUG
       printf("WAKE: tmin=%21.15le, tmax=%21.15le, np=%" PRId64 "\n", tmin, tmax, np);
       fflush(stdout);
@@ -178,7 +187,18 @@ void track_through_wake(double **part0, int64_t np0, WAKE *wakeData, double *PoI
       printf("WAKE: global tmin=%21.15le, tmax=%21.15le, np=%" PRId64 "\n", tmin, tmax, np);
       fflush(stdout);
 #  endif
+      if (isSlave && distributedBeam) {
+        /* Every worker gets here for every bucket in range.  A bucket empty on all workers gives
+         * tmin>tmax on all of them alike and is skipped.  Otherwise, with N_BINS, take the bucket's
+         * mean time over all workers (as ZLONGIT does), so that every worker bins on the same grid. */
+        if (tmin > tmax)
+          continue;
+        if (wakeData->n_bins)
+          tmean = computeAverage_p(time, np, workers);
+      } else
 #endif
+      if (np)
+        compute_average(&tmean, time, np);
       if (isSlave || !distributedBeam) {
         if ((tmax - tmin) > (wakeData->t[wakeData->wakePoints - 1] - wakeData->t[0])) {
           if (!wakeData->allowLongBeam) {
@@ -390,7 +410,7 @@ void applyLongitudinalWakeKicks(double **part, double *time, long *pbin, int64_t
 }
 
 typedef struct {
-  char *filename;
+  char *filename, *tColumn, *WColumn;
   long points;
   double *t, *W;
 } WAKE_DATA;
@@ -447,7 +467,9 @@ void set_up_wake(WAKE *wakeData, RUN *run, long pass, long particles, CHARGE *ch
     bombElegant("supply WColumn for WAKE element", NULL);
 
   for (iw = 0; iw < storedWakes; iw++) {
-    if (strcmp(storedWake[iw].filename, wakeData->inputFile) == 0)
+    if (strcmp(storedWake[iw].filename, wakeData->inputFile) == 0 &&
+        strcmp(storedWake[iw].tColumn, wakeData->tColumn) == 0 &&
+        strcmp(storedWake[iw].WColumn, wakeData->WColumn) == 0)
       break;
   }
 
@@ -487,7 +509,9 @@ void set_up_wake(WAKE *wakeData, RUN *run, long pass, long particles, CHARGE *ch
 
     /* record in wake storage */
     if (!(storedWake = SDDS_Realloc(storedWake, sizeof(*storedWake) * (storedWakes + 1))) ||
-        !SDDS_CopyString(&storedWake[storedWakes].filename, wakeData->inputFile))
+        !SDDS_CopyString(&storedWake[storedWakes].filename, wakeData->inputFile) ||
+        !SDDS_CopyString(&storedWake[storedWakes].tColumn, wakeData->tColumn) ||
+        !SDDS_CopyString(&storedWake[storedWakes].WColumn, wakeData->WColumn))
       SDDS_Bomb("Memory allocation failure (WAKE)");
     storedWake[storedWakes].t = wakeData->t;
     storedWake[storedWakes].W = wakeData->W;
