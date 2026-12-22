@@ -29,10 +29,10 @@
  * Energy channel.  The RF-phase and RF-frequency actuators are one physical knob, the RF phase
  * seen by the beam, separated by an integration (a frequency offset held for one turn advances
  * the cavity phase by 2*pi*h*df/f).  Which of them "damps" and which "corrects DC" is therefore
- * a property of the CONTROLLER, not the actuator: rf_Kd on the frequency acts like rf_phase_Kp
+ * a property of the CONTROLLER, not the actuator: frequency_Kd on the frequency acts like rf_phase_Kp
  * (damping at the synchrotron frequency), and only an integral frequency term reaches DC.  An
  * integral-only frequency loop has no damping term and is unstable through the synchrotron
- * resonance unless it is notched (rf_bpm_filter_file) or given derivative gain.  Three energy
+ * resonance unless it is notched (frequency_bpm_filter_file) or given derivative gain.  Three energy
  * configurations are available:
  *
  * FAST loop (CM->C/T matrices): updates every iteration. The steering correctors plus an
@@ -44,7 +44,7 @@
  * correctors automatically.  Cavities: &steering_element target=fofb, item=DELTA_PHASE.
  *
  * SEPARATE frequency loop (include_rf_frequency=1; matrix plane->Crf/Trf, updated every
- * rf_update_multiplier iterations, optionally on its own rf_bpm_filter_file signal): the
+ * frequency_update_multiplier iterations, optionally on its own frequency_bpm_filter_file signal): the
  * selected RFCA cavities form one joint frequency knob whose static dispersive response
  * dx_i/df = -eta_i/(alpha_c*f0) is its own single-column pseudo-inverse.  Without a phase
  * column the corrector solve is made eta-blind by projecting the dispersion out of Q
@@ -102,6 +102,9 @@ static STEERING_LIST fofbSL[2];
 static STEERING_LIST fofbRFsl;
 static STEERING_LIST fofbRFPhasesl;
 static long fofbSLDeclared[2] = {0, 0};
+/* per-entry setpoint resolution for the declared correctors, parallel to fofbSL[idx] (from the
+   steering_element resolution; 0 = none given, fall back to corrector_resolution) */
+static double *fofbSLRes[2] = {NULL, NULL};
 static long fofbRFDeclared = 0;
 static long fofbRFPhaseDeclared = 0;
 
@@ -128,9 +131,19 @@ long fofbOffsetMomentumAlso(void) { return fofbOffsetMomentumAlsoFlag; }
    is a plane corrector. */
 
 long fofbAddSteerElem(long plane, char *name, char *item, char *element_type, double tweek, double limit,
+                      double resolution,
                       long start_occurence, long end_occurence, long occurence_step,
                       double s_start, double s_end, LINE_LIST *beamline, RUN *run, long verbose) {
   long found;
+  if (!isfinite(resolution) || resolution < 0)
+    bombElegant("steering_element: resolution must be finite and >= 0 (0 means use corrector_resolution)", NULL);
+  if (resolution && item &&
+      (strcmp(item, "FREQ") == 0 || strcmp(item, "PHASE") == 0 || strcmp(item, "DELTA_PHASE") == 0 ||
+       strcmp(item, "PHASE_SETPOINT") == 0))
+    bombElegant("steering_element: resolution applies only to fast_orbit_feedback correctors.  The rf frequency "
+                "and rf phase actuators are each one value shared by all their cavities; use frequency_resolution "
+                "or rf_phase_resolution in &fast_orbit_feedback instead.",
+                NULL);
   if (item && strcmp(item, "FREQ") == 0) {
     found = add_steer_elem_to_lists(&fofbRFsl, plane, name, item, element_type, tweek, limit,
                                     start_occurence, end_occurence, occurence_step, s_start, s_end,
@@ -151,11 +164,19 @@ long fofbAddSteerElem(long plane, char *name, char *item, char *element_type, do
     if (found)
       fofbRFPhaseDeclared = 1;
   } else {
-    long idx = (plane == 2) ? 1 : 0;
+    long idx = (plane == 2) ? 1 : 0, n0, k;
+    n0 = fofbSL[idx].n_corr_types;
     found = add_steer_elem_to_lists(&fofbSL[idx], plane, name, item ? item : (idx ? "VKICK" : "HKICK"),
                                     element_type, tweek, limit,
                                     start_occurence, end_occurence, occurence_step, s_start, s_end,
                                     beamline, run, 0, verbose);
+    /* record this command's resolution for the entries it just appended (the list is rebuilt from
+       scratch when it was empty, so entries before n0 keep their earlier values) */
+    if (fofbSL[idx].n_corr_types > n0) {
+      fofbSLRes[idx] = SDDS_Realloc(fofbSLRes[idx], sizeof(*fofbSLRes[idx]) * fofbSL[idx].n_corr_types);
+      for (k = n0; k < fofbSL[idx].n_corr_types; k++)
+        fofbSLRes[idx][k] = resolution;
+    }
     if (found)
       fofbSLDeclared[idx] = 1;
   }
@@ -193,7 +214,7 @@ typedef struct {
   double xTick, yTick; /* running filtered readout (value at the last turn = the tick) */
   /* separate x-filter for the RF-frequency loop (x/dispersive plane only): the frequency
      integrator must average over the synchrotron period (notch f_s) while steering keeps a
-     short bpm_filter_file; populated only when rf_bpm_filter_file is set. */
+     short bpm_filter_file; populated only when frequency_bpm_filter_file is set. */
   IIRFILTER *xFilterRF;
   long nxFilterRF;
   double xTickRF; /* running RF-loop filtered readout; == raw reading when no RF bank */
@@ -212,13 +233,16 @@ typedef struct {
   double *ePrev;       /* previous PID error (parameter units) */
   double *lastApplied; /* last physically-applied parameter value (for change test) */
   short *actPegged;    /* nonzero while actuator setpoint is pegged at the limit */
+  double *res;         /* setpoint resolution per actuator (0 = none): sent = base + n*res */
+  double *resNLo, *resNHi; /* allowed step counts n (sent within the actuator's limit), set at setup */
+  short *resHasRange;  /* nonzero if resNLo/resNHi apply (res > 0 and a limit is set) */
   long *kickOffset;    /* SL.param_offset[sl_index] for each corrector */
   IIRFILTER **actFilter; /* per-corrector actuator IIR bank (own state) */
   long *nActFilter;
   double Kp, Ki, Kd;   /* steering-class PID gains */
   /* RF-FREQUENCY actuator (x plane only): the selected RFCAs form one joint knob with
      its OWN separate single-column (eta-shaped) response matrix Crf/Trf and scalar PID
-     state (NOT a column of CM->C).  Updated on the slow cadence (rf_update_multiplier),
+     state (NOT a column of CM->C).  Updated on the slow cadence (frequency_update_multiplier),
      held (zero-order) between updates. */
   MAT *Crf, *Trf;      /* standalone RF-frequency response (nmon x 1) and its -pinv (1 x nmon) */
   double rfKp, rfKi, rfKd; /* RF-class PID gains */
@@ -228,8 +252,14 @@ typedef struct {
   double rfIacc;       /* RF-frequency PID integral accumulator (Hz) */
   double rfEPrev;      /* previous RF-frequency PID error (Hz) */
   double rfLastApplied;/* last physically-applied RF frequency (Hz, after any ramp) */
-  short rfPegged;      /* nonzero while rfU is clamped at rf_frequency_limit */
-  IIRFILTER *rfActFilter; /* optional RF-frequency actuator ramp bank (rf_frequency_filter_file) */
+  double rfTrev0;      /* revolution time at rfBase (s): revolution_length/(beta0*c) */
+  double rfClock;      /* laboratory time of the beam at the start of the current pass (s) */
+  double rfClock0;     /* mean laboratory time of the beam at the start of the first pass (s) */
+  long rfClockPass;    /* pass to which rfClock refers (-1 before the first update) */
+  short rfPegged;      /* nonzero while rfU is clamped at frequency_limit */
+  double rfResNLo, rfResNHi; /* allowed frequency_resolution step counts about rfBase, set at setup */
+  short rfResHasRange; /* nonzero if rfResNLo/rfResNHi apply */
+  IIRFILTER *rfActFilter; /* optional RF-frequency actuator ramp bank (frequency_filter_file) */
   long nRfActFilter;
   ELEMENT_LIST **rfElem; /* selected RFCA elements driven with a common detuning */
   double *rfBaseFreq;  /* each selected cavity's base frequency (Hz) */
@@ -243,7 +273,7 @@ typedef struct {
   long phaseIndex;            /* CM->ncor index of the RF-phase column, or -1 if inactive */
   /* RF-FREQUENCY as a column of the fast matrix (include_rf_frequency=2): CM->C column at
      freqIndex (sl_index==-3 sentinel), response -eta_i/(alpha_c*f0) per Hz scaled by s_freq,
-     driven by the rf_Kp/Ki/Kd class and clamped at rf_frequency_limit.  Its command is handed
+     driven by the frequency_Kp/Ki/Kd class and clamped at frequency_limit.  Its command is handed
      to rfU, so the per-turn frequency write path (actuator filter, phase_fiducial rescale) is
      shared with the separate slow loop, which is not run in this mode. */
   long freqIndex;             /* CM->ncor index of the RF-frequency column, or -1 if none */
@@ -368,8 +398,8 @@ static void attachMonitorData(FOFB_PLANE *plane) {
     if (plane->coord == 2 && !bd->yFilter)
       bd->yFilter = loadFilterBank(bpm_filter_file, &bd->nyFilter);
     /* dedicated BPM filter for the RF-frequency loop (x plane only) */
-    if (plane->coord == 0 && include_rf_frequency && rf_bpm_filter_file && !bd->xFilterRF)
-      bd->xFilterRF = loadFilterBank(rf_bpm_filter_file, &bd->nxFilterRF);
+    if (plane->coord == 0 && include_rf_frequency && frequency_bpm_filter_file && !bd->xFilterRF)
+      bd->xFilterRF = loadFilterBank(frequency_bpm_filter_file, &bd->nxFilterRF);
   }
 }
 
@@ -606,7 +636,10 @@ static void fofbDecompose(FOFB_PLANE *plane, MAT *Q) {
   if (outside2 < 0)
     outside2 = 0; /* round-off only; the deficit is a sum of squares */
   plane->rmsCorrectable = n ? sqrt(corr2 / n) : 0;
-  plane->rmsUncorrectable = n ? sqrt((norm2 - corr2) / n) : 0;
+  /* truncated modes (inSpace2 - corr2, a sum of squares) plus the clamped unreachable complement; the
+     equivalent norm2 - corr2 can be slightly negative from round-off when the orbit is fully correctable,
+     which made this NaN */
+  plane->rmsUncorrectable = n ? sqrt(((inSpace2 - corr2) + outside2) / n) : 0;
 }
 
 /* invert CM->C into CM->T = -C^-1, mirroring the COMPUTE_RESPONSE_INVERT block of
@@ -751,11 +784,18 @@ static void buildRFMatrix(FOFB_PLANE *plane, RUN *run, LINE_LIST *beamline) {
     free(rfcaType);
   }
   plane->nRF = fofbRFsl.n_corr_types;
+  /* the actuator writes FREQ and keeps each cavity's phase continuous through its RFCA state */
+  for (k = 0; k < plane->nRF; k++) {
+    ELEMENT_LIST *e = fofbRFsl.elem[k];
+    if ((e->type != T_RFCA && e->type != T_RFCW) || strcmp(fofbRFsl.corr_param[k], "FREQ") != 0)
+      bombElegantVA("fast_orbit_feedback: RF-frequency actuator element %s#%ld (%s, item %s) must be an RFCA or RFCW "
+                    "with item FREQ\n", e->name, e->occurence, entity_name[e->type], fofbRFsl.corr_param[k]);
+  }
 
   alpha_c = beamline->alpha[0];
   if (alpha_c == 0)
     bombElegant("fast_orbit_feedback: momentum compaction alpha_c is zero; cannot form RF-frequency response (need &twiss_output)", NULL);
-  f0 = ((RFCA *)(fofbRFsl.elem[0]->p_elem))->freq;
+  f0 = *((double *)(fofbRFsl.elem[0]->p_elem + fofbRFsl.param_offset[0]));
   if (f0 <= 0)
     bombElegant("fast_orbit_feedback: RF cavity has non-positive FREQ", NULL);
 
@@ -789,9 +829,16 @@ static void buildRFMatrix(FOFB_PLANE *plane, RUN *run, LINE_LIST *beamline) {
   plane->rfBase = plane->rfBaseFreq[0];
   plane->rfU = plane->rfBase;
   plane->rfLastApplied = plane->rfBase;
+  /* The beam is locked to the rf, so a pass takes rfTrev0*rfBase/f at frequency f.  rfClock sums that from
+     rfClock0, the mean arrival time of the beam at the start of the first pass (set from the beam in
+     doFastOrbitFeedback), giving the laboratory time at which a frequency change takes effect (see
+     fofbUpdateActuators). */
+  plane->rfTrev0 = beamline->revolution_length / (c_mks * run->p_central / sqrt(sqr(run->p_central) + 1));
+  plane->rfClock = plane->rfClock0 = 0;
+  plane->rfClockPass = -1;
   plane->rfIacc = plane->rfEPrev = 0;
   plane->rfPegged = 0;
-  plane->rfActFilter = loadFilterBank(rf_frequency_filter_file, &plane->nRfActFilter);
+  plane->rfActFilter = loadFilterBank(frequency_filter_file, &plane->nRfActFilter);
 
   if (verbosity)
     printf("fast_orbit_feedback: RF-frequency actuator active over %ld cavity(ies), f0=%.6e Hz, alpha_c=%.6e (%s)\n",
@@ -1022,8 +1069,8 @@ static void appendPhaseActuator(FOFB_PLANE *plane, RUN *run, LINE_LIST *beamline
     sP += phasecol[i] * phasecol[i];
   rmsC = nSteer ? sqrt(sC / ((double)nmon * nSteer)) : 1.0;
   rmsP = sqrt(sP / nmon);
-  if (rf_response_scale > 0)
-    s_phase = rf_response_scale;
+  if (frequency_response_scale > 0)
+    s_phase = frequency_response_scale;
   else
     s_phase = (rmsP > 0 && rmsC > 0) ? rmsC / rmsP : 1.0;
   plane->s_phase = s_phase;
@@ -1065,8 +1112,8 @@ static void appendPhaseActuator(FOFB_PLANE *plane, RUN *run, LINE_LIST *beamline
  * The frequency and phase actuators are one physical knob, the RF phase seen by the beam,
  * separated by an integration: a frequency offset held for one turn advances the cavity phase
  * by 2*pi*h*df/f.  So a frequency column with PID control covers what the phase column does --
- * rf_Kd acts as a damper like rf_phase_Kp, rf_Kp shifts the synchrotron tune like rf_phase_Ki,
- * and rf_Ki adds the DC authority the phase column lacks.  Putting it in the fast matrix rather
+ * frequency_Kd acts as a damper like rf_phase_Kp, frequency_Kp shifts the synchrotron tune like rf_phase_Ki,
+ * and frequency_Ki adds the DC authority the phase column lacks.  Putting it in the fast matrix rather
  * than in the separate slow loop has two consequences:
  *   - the least-squares solve partitions the orbit by itself, the eta-shaped part going to this
  *     column and the rest to the correctors, exactly as with the phase column, so no projection
@@ -1095,7 +1142,7 @@ static void appendFrequencyColumn(FOFB_PLANE *plane, LINE_LIST *beamline) {
     fcol[i] = -(CM->umoni[i]->twiss ? CM->umoni[i]->twiss->etax : 0) / (alpha_c * f0);
 
   /* conditioning scale so the column carries weight comparable to the correctors (same rule as
-     the phase column; rf_response_scale>0 overrides) */
+     the phase column; frequency_response_scale>0 overrides) */
   for (j = 0; j < nSteer; j++)
     for (i = 0; i < nmon; i++)
       sC += Mij(CM->C, i, j) * Mij(CM->C, i, j);
@@ -1103,8 +1150,8 @@ static void appendFrequencyColumn(FOFB_PLANE *plane, LINE_LIST *beamline) {
     sF += fcol[i] * fcol[i];
   rmsC = nSteer ? sqrt(sC / ((double)nmon * nSteer)) : 1.0;
   rmsF = sqrt(sF / nmon);
-  if (rf_response_scale > 0)
-    s_freq = rf_response_scale;
+  if (frequency_response_scale > 0)
+    s_freq = frequency_response_scale;
   else
     s_freq = (rmsF > 0 && rmsC > 0) ? rmsC / rmsF : 1.0;
   plane->s_freq = s_freq;
@@ -1310,6 +1357,10 @@ static void fofbLoadResponseMatrix(CORMON_DATA *CM, char *filename, RUN *run, lo
 
 /* ------------------------------------------------------------------ */
 
+static void fofbPrepareQuantization(const char *what, double base, double res, double limitVal, double limitRef,
+                                    double *nLo, double *nHi, short *hasRange);
+static void fofbActuatorLimit(FOFB_PLANE *plane, long i, double *limitVal, double *limitRef);
+
 static void setupPlane(FOFB_PLANE *plane, long coord, RUN *run, VARY *control, LINE_LIST *beamline) {
   CORMON_DATA *CM;
   STEERING_LIST *SL;
@@ -1469,9 +1520,13 @@ static void setupPlane(FOFB_PLANE *plane, long coord, RUN *run, VARY *control, L
   plane->ePrev = tmalloc(sizeof(*plane->ePrev) * CM->ncor);
   plane->lastApplied = tmalloc(sizeof(*plane->lastApplied) * CM->ncor);
   plane->actPegged = tmalloc(sizeof(*plane->actPegged) * CM->ncor);
+  plane->res = tmalloc(sizeof(*plane->res) * CM->ncor);
   plane->kickOffset = tmalloc(sizeof(*plane->kickOffset) * CM->ncor);
   plane->actFilter = tmalloc(sizeof(*plane->actFilter) * CM->ncor);
   plane->nActFilter = tmalloc(sizeof(*plane->nActFilter) * CM->ncor);
+  plane->resNLo = tmalloc(sizeof(*plane->resNLo) * CM->ncor);
+  plane->resNHi = tmalloc(sizeof(*plane->resNHi) * CM->ncor);
+  plane->resHasRange = tmalloc(sizeof(*plane->resHasRange) * CM->ncor);
   for (i = 0; i < CM->ncor; i++) {
     long sl_index = CM->sl_index[i];
     if (sl_index == -2) {
@@ -1482,32 +1537,89 @@ static void setupPlane(FOFB_PLANE *plane, long coord, RUN *run, VARY *control, L
       plane->kickOffset[i] = plane->rfPhaseOffset[0];
       plane->base[i] = plane->rfBasePhase[0];
       plane->actFilter[i] = loadFilterBank(rf_phase_filter_file, &plane->nActFilter[i]);
+      plane->res[i] = rf_phase_resolution;
     } else if (sl_index == -3) {
       /* RF-frequency column: setpoint in Hz about the reference cavity frequency.  It is not
          written through this per-actuator path; updateSetpoints hands it to rfU and the shared
-         frequency writer applies it (with rf_frequency_filter_file, if any). */
+         frequency writer applies it (with frequency_filter_file, if any). */
       plane->kickOffset[i] = plane->rfFreqOffset[0];
       plane->base[i] = plane->rfBase;
       plane->actFilter[i] = NULL;
       plane->nActFilter[i] = 0;
+      plane->res[i] = frequency_resolution; /* applied by the shared frequency writer */
     } else {
       ELEMENT_LIST *corr = CM->ucorr[i];
       plane->kickOffset[i] = SL->param_offset[sl_index];
       plane->base[i] = *((double *)(corr->p_elem + plane->kickOffset[i]));
       plane->actFilter[i] = loadFilterBank(steering_filter_file, &plane->nActFilter[i]);
+      /* a resolution given on this corrector's steering_element wins; otherwise corrector_resolution */
+      plane->res[i] = corrector_resolution;
+      if (fofbSLDeclared[idx] && fofbSLRes[idx] && fofbSLRes[idx][sl_index] > 0)
+        plane->res[i] = fofbSLRes[idx][sl_index];
     }
     plane->u[i] = plane->base[i];
     plane->lastApplied[i] = plane->base[i];
     plane->Iacc[i] = plane->ePrev[i] = 0;
     plane->actPegged[i] = 0;
+    {
+      /* The initial value must be finite (it anchors the resolution grid and the rf limits), and
+         a resolution is checked against the values it must step over and the limit the sent value
+         must respect; the allowed step-count range is computed here once, not per turn. */
+      char what[512];
+      double limitVal, limitRef;
+      if (sl_index == -2)
+        snprintf(what, sizeof(what), "the rf-phase actuator (%s#%ld PHASE)", CM->ucorr[i]->name,
+                 CM->ucorr[i]->occurence);
+      else if (sl_index == -3)
+        snprintf(what, sizeof(what), "the rf-frequency actuator (%s#%ld FREQ)", CM->ucorr[i]->name,
+                 CM->ucorr[i]->occurence);
+      else
+        snprintf(what, sizeof(what), "corrector %s#%ld %s", CM->ucorr[i]->name, CM->ucorr[i]->occurence,
+                 SL->corr_param[sl_index]);
+      if (!isfinite(plane->base[i])) {
+        char msg[1024];
+        snprintf(msg, sizeof(msg), "fast_orbit_feedback: the initial value of %s is not finite (%g)", what,
+                 plane->base[i]);
+        bombElegant(msg, NULL);
+      }
+      fofbActuatorLimit(plane, i, &limitVal, &limitRef);
+      fofbPrepareQuantization(what, plane->base[i], plane->res[i], limitVal, limitRef, &plane->resNLo[i],
+                              &plane->resNHi[i], &plane->resHasRange[i]);
+    }
+  }
+
+  /* every driven cavity's initial frequency and phase must be finite; the shared frequency writer
+     quantizes rfU about rfBase, so its allowed step-count range is prepared here as well */
+  for (i = 0; i < plane->nRF; i++)
+    if (!isfinite(plane->rfBaseFreq[i])) {
+      char msg[1024];
+      snprintf(msg, sizeof(msg), "fast_orbit_feedback: the initial frequency of rf cavity %s#%ld is not finite (%g)",
+               plane->rfElem[i]->name, plane->rfElem[i]->occurence, plane->rfBaseFreq[i]);
+      bombElegant(msg, NULL);
+    }
+  for (i = 0; i < plane->nRFPhase; i++)
+    if (!isfinite(plane->rfBasePhase[i])) {
+      char msg[1024];
+      snprintf(msg, sizeof(msg), "fast_orbit_feedback: the initial phase of rf cavity %s#%ld is not finite (%g)",
+               plane->rfPhaseElem[i]->name, plane->rfPhaseElem[i]->occurence, plane->rfBasePhase[i]);
+      bombElegant(msg, NULL);
+    }
+  plane->rfResHasRange = 0;
+  plane->rfResNLo = plane->rfResNHi = 0;
+  if (plane->nRF > 0) {
+    char what[512];
+    snprintf(what, sizeof(what), "the rf-frequency actuator (%s#%ld)", plane->rfElem[0]->name,
+             plane->rfElem[0]->occurence);
+    fofbPrepareQuantization(what, plane->rfBase, frequency_resolution, frequency_limit, plane->rfBase,
+                            &plane->rfResNLo, &plane->rfResNHi, &plane->rfResHasRange);
   }
 
   plane->Kp = steering_Kp;
   plane->Ki = steering_Ki;
   plane->Kd = steering_Kd;
-  plane->rfKp = rf_Kp;
-  plane->rfKi = rf_Ki;
-  plane->rfKd = rf_Kd;
+  plane->rfKp = frequency_Kp;
+  plane->rfKi = frequency_Ki;
+  plane->rfKd = frequency_Kd;
 
   attachMonitorData(plane);
 
@@ -1535,16 +1647,28 @@ void setupFastOrbitFeedback(NAMELIST_TEXT *nltext, RUN *run, VARY *control, LINE
 
   /* feedback cadence: run_control n_passes is no longer used by FOFB.  passes_between_updates
      (turns tracked between fast updates) is required; the slow RF-frequency loop updates every
-     rf_update_multiplier fast iterations. */
+     frequency_update_multiplier fast iterations. */
+  if (!isfinite(corrector_resolution) || !isfinite(frequency_resolution) || !isfinite(rf_phase_resolution) ||
+      corrector_resolution < 0 || frequency_resolution < 0 || rf_phase_resolution < 0)
+    bombElegant("fast_orbit_feedback: corrector_resolution, frequency_resolution and rf_phase_resolution must be "
+                "finite and >= 0 (0 means no resolution)",
+                NULL);
+  if (clamp_filter_at_limit != 0 && clamp_filter_at_limit != 1)
+    bombElegant("fast_orbit_feedback: clamp_filter_at_limit must be 0 or 1", NULL);
+  if (!isfinite(corrector_limit) || !isfinite(frequency_limit) || !isfinite(rf_phase_limit) ||
+      corrector_limit < 0 || frequency_limit < 0 || rf_phase_limit < 0)
+    bombElegant("fast_orbit_feedback: corrector_limit, frequency_limit and rf_phase_limit must be finite "
+                "and >= 0 (0 means no limit)",
+                NULL);
   if (passes_between_updates <= 0)
     bombElegant("fast_orbit_feedback: passes_between_updates must be > 0 (the number of turns tracked "
                 "between fast feedback updates).  run_control n_passes is no longer used by FOFB.", NULL);
-  if (rf_update_multiplier < 1)
-    bombElegant("fast_orbit_feedback: rf_update_multiplier must be >= 1 (the slow RF-frequency loop "
-                "updates every rf_update_multiplier fast iterations).", NULL);
-  if (rf_update_multiplier > 1 && !include_rf_frequency)
-    printWarning("fast_orbit_feedback: rf_update_multiplier > 1 but include_rf_frequency is 0.",
-                 "rf_update_multiplier only paces the slow RF-frequency loop; it has no effect here.");
+  if (frequency_update_multiplier < 1)
+    bombElegant("fast_orbit_feedback: frequency_update_multiplier must be >= 1 (the slow RF-frequency loop "
+                "updates every frequency_update_multiplier fast iterations).", NULL);
+  if (frequency_update_multiplier > 1 && !include_rf_frequency)
+    printWarning("fast_orbit_feedback: frequency_update_multiplier > 1 but include_rf_frequency is 0.",
+                 "frequency_update_multiplier only paces the slow RF-frequency loop; it has no effect here.");
   /* A &steering_element can declare the RF cavities for the frequency/phase actuators, but the
      actuator itself is built only when its include_rf_* flag is set (setupPlane gates buildRFMatrix
      on include_rf_frequency and appendPhaseActuator on include_rf_phase).  Declaring the cavities
@@ -1563,8 +1687,8 @@ void setupFastOrbitFeedback(NAMELIST_TEXT *nltext, RUN *run, VARY *control, LINE
     printWarning("fast_orbit_feedback: rf_phase_filter_file is set but include_rf_phase is 0.",
                  "The RF-phase actuator is not built, so the phase filter file is ignored.  "
                  "Set include_rf_phase=1 to use it.");
-  if (rf_frequency_filter_file && !include_rf_frequency)
-    printWarning("fast_orbit_feedback: rf_frequency_filter_file is set but include_rf_frequency is 0.",
+  if (frequency_filter_file && !include_rf_frequency)
+    printWarning("fast_orbit_feedback: frequency_filter_file is set but include_rf_frequency is 0.",
                  "The RF-frequency actuator is not built, so the frequency filter file is ignored.  "
                  "Set include_rf_frequency=1 to use it.");
 
@@ -1578,14 +1702,14 @@ void setupFastOrbitFeedback(NAMELIST_TEXT *nltext, RUN *run, VARY *control, LINE
   if (include_rf_frequency == 2 && include_rf_phase)
     bombElegant("fast_orbit_feedback: include_rf_frequency=2 cannot be combined with include_rf_phase. "
                 "Both actuators are columns proportional to the dispersion, so together they make the "
-                "fast matrix singular.  A frequency column with rf_Kd provides the damping the phase "
+                "fast matrix singular.  A frequency column with frequency_Kd provides the damping the phase "
                 "column would.", NULL);
-  if (include_rf_frequency == 2 && rf_bpm_filter_file)
-    bombElegant("fast_orbit_feedback: rf_bpm_filter_file is not used with include_rf_frequency=2. "
+  if (include_rf_frequency == 2 && frequency_bpm_filter_file)
+    bombElegant("fast_orbit_feedback: frequency_bpm_filter_file is not used with include_rf_frequency=2. "
                 "The frequency column is solved from the same filtered orbit as the correctors "
                 "(bpm_filter_file).", NULL);
-  if (include_rf_frequency == 2 && rf_update_multiplier > 1)
-    printWarning("fast_orbit_feedback: rf_update_multiplier is ignored with include_rf_frequency=2.",
+  if (include_rf_frequency == 2 && frequency_update_multiplier > 1)
+    printWarning("fast_orbit_feedback: frequency_update_multiplier is ignored with include_rf_frequency=2.",
                  "The frequency column is updated every iteration together with the correctors.");
   /* The corrector columns must describe the machine the loop actually controls.  The RF
      frequency does not follow each corrector -- it is held fixed, or moved only by the
@@ -1626,13 +1750,13 @@ void setupFastOrbitFeedback(NAMELIST_TEXT *nltext, RUN *run, VARY *control, LINE
                  "The correctors are made blind to the dispersive orbit and no other actuator is "
                  "present to correct it, so any dispersive orbit (e.g. from an energy offset) "
                  "will be left uncorrected.");
-  /* rf_bpm_filter_file gives the RF-frequency loop its own BPM filter (to notch the
+  /* frequency_bpm_filter_file gives the RF-frequency loop its own BPM filter (to notch the
      synchrotron line that destabilizes the frequency integrator at any gain) -- it only
      has meaning for that loop. */
-  if (rf_bpm_filter_file && !include_rf_frequency)
-    bombElegant("fast_orbit_feedback: rf_bpm_filter_file is set but include_rf_frequency is 0. "
+  if (frequency_bpm_filter_file && !include_rf_frequency)
+    bombElegant("fast_orbit_feedback: frequency_bpm_filter_file is set but include_rf_frequency is 0. "
                 "The dedicated RF-loop BPM filter only applies to the RF-frequency actuator; "
-                "enable include_rf_frequency or remove rf_bpm_filter_file.", NULL);
+                "enable include_rf_frequency or remove frequency_bpm_filter_file.", NULL);
   if (use_response_from_computed_orbits) {
     if (closed_orbit_accuracy <= 0)
       bombElegant("closed_orbit_accuracy must be > 0", NULL);
@@ -1762,7 +1886,7 @@ void setupFastOrbitFeedback(NAMELIST_TEXT *nltext, RUN *run, VARY *control, LINE
        (SDDS_SetParameters after SDDS_StartPage).  These are always defined, independent of
        which optional loops are enabled. */
     if (!SDDS_DefineSimpleParameter(&SDDS_fofb, "passes_between_updates", NULL, SDDS_LONG) ||
-        !SDDS_DefineSimpleParameter(&SDDS_fofb, "rf_update_multiplier", NULL, SDDS_LONG) ||
+        !SDDS_DefineSimpleParameter(&SDDS_fofb, "frequency_update_multiplier", NULL, SDDS_LONG) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "flush_interval", NULL, SDDS_LONG) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "verbosity", NULL, SDDS_LONG) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "fixed_length_matrix", NULL, SDDS_LONG) ||
@@ -1792,16 +1916,20 @@ void setupFastOrbitFeedback(NAMELIST_TEXT *nltext, RUN *run, VARY *control, LINE
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "steering_Kd", NULL, SDDS_DOUBLE) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "corrector_limit", "rad", SDDS_DOUBLE) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "include_rf_frequency", NULL, SDDS_LONG) ||
-        !SDDS_DefineSimpleParameter(&SDDS_fofb, "rf_Kp", NULL, SDDS_DOUBLE) ||
-        !SDDS_DefineSimpleParameter(&SDDS_fofb, "rf_Ki", NULL, SDDS_DOUBLE) ||
-        !SDDS_DefineSimpleParameter(&SDDS_fofb, "rf_Kd", NULL, SDDS_DOUBLE) ||
-        !SDDS_DefineSimpleParameter(&SDDS_fofb, "rf_frequency_limit", "Hz", SDDS_DOUBLE) ||
-        !SDDS_DefineSimpleParameter(&SDDS_fofb, "rf_response_scale", NULL, SDDS_DOUBLE) ||
+        !SDDS_DefineSimpleParameter(&SDDS_fofb, "frequency_Kp", NULL, SDDS_DOUBLE) ||
+        !SDDS_DefineSimpleParameter(&SDDS_fofb, "frequency_Ki", NULL, SDDS_DOUBLE) ||
+        !SDDS_DefineSimpleParameter(&SDDS_fofb, "frequency_Kd", NULL, SDDS_DOUBLE) ||
+        !SDDS_DefineSimpleParameter(&SDDS_fofb, "frequency_limit", "Hz", SDDS_DOUBLE) ||
+        !SDDS_DefineSimpleParameter(&SDDS_fofb, "frequency_response_scale", NULL, SDDS_DOUBLE) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "include_rf_phase", NULL, SDDS_LONG) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "rf_phase_Kp", NULL, SDDS_DOUBLE) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "rf_phase_Ki", NULL, SDDS_DOUBLE) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "rf_phase_Kd", NULL, SDDS_DOUBLE) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "rf_phase_limit", "deg", SDDS_DOUBLE) ||
+        !SDDS_DefineSimpleParameter(&SDDS_fofb, "clamp_filter_at_limit", NULL, SDDS_LONG) ||
+        !SDDS_DefineSimpleParameter(&SDDS_fofb, "corrector_resolution", "rad", SDDS_DOUBLE) ||
+        !SDDS_DefineSimpleParameter(&SDDS_fofb, "frequency_resolution", "Hz", SDDS_DOUBLE) ||
+        !SDDS_DefineSimpleParameter(&SDDS_fofb, "rf_phase_resolution", "deg", SDDS_DOUBLE) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "rf_phase_response_scale", NULL, SDDS_DOUBLE) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "subtract_dispersion", NULL, SDDS_LONG) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "anti_windup", NULL, SDDS_LONG) ||
@@ -1812,8 +1940,8 @@ void setupFastOrbitFeedback(NAMELIST_TEXT *nltext, RUN *run, VARY *control, LINE
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "bpm_filter_file", NULL, SDDS_STRING) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "steering_filter_file", NULL, SDDS_STRING) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "rf_phase_filter_file", NULL, SDDS_STRING) ||
-        !SDDS_DefineSimpleParameter(&SDDS_fofb, "rf_frequency_filter_file", NULL, SDDS_STRING) ||
-        !SDDS_DefineSimpleParameter(&SDDS_fofb, "rf_bpm_filter_file", NULL, SDDS_STRING) ||
+        !SDDS_DefineSimpleParameter(&SDDS_fofb, "frequency_filter_file", NULL, SDDS_STRING) ||
+        !SDDS_DefineSimpleParameter(&SDDS_fofb, "frequency_bpm_filter_file", NULL, SDDS_STRING) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "output", NULL, SDDS_STRING) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "center_on_orbit", NULL, SDDS_LONG) ||
         !SDDS_DefineSimpleParameter(&SDDS_fofb, "center_momentum_also", NULL, SDDS_LONG) ||
@@ -1882,7 +2010,7 @@ void setupFastOrbitFeedback(NAMELIST_TEXT *nltext, RUN *run, VARY *control, LINE
        and STRING parameters guard NULL with "".  Split across calls only for readability. */
     if (!SDDS_SetParameters(&SDDS_fofb, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE,
             "passes_between_updates", (int32_t)passes_between_updates,
-            "rf_update_multiplier", (int32_t)rf_update_multiplier,
+            "frequency_update_multiplier", (int32_t)frequency_update_multiplier,
             "flush_interval", (int32_t)flush_interval,
             "verbosity", (int32_t)verbosity,
             "fixed_length_matrix", (int32_t)fixed_length_matrix,
@@ -1911,12 +2039,15 @@ void setupFastOrbitFeedback(NAMELIST_TEXT *nltext, RUN *run, VARY *control, LINE
             "steering_Kp", steering_Kp, "steering_Ki", steering_Ki, "steering_Kd", steering_Kd,
             "corrector_limit", corrector_limit,
             "include_rf_frequency", (int32_t)include_rf_frequency,
-            "rf_Kp", rf_Kp, "rf_Ki", rf_Ki, "rf_Kd", rf_Kd,
-            "rf_frequency_limit", rf_frequency_limit,
-            "rf_response_scale", rf_response_scale,
+            "frequency_Kp", frequency_Kp, "frequency_Ki", frequency_Ki, "frequency_Kd", frequency_Kd,
+            "frequency_limit", frequency_limit,
+            "frequency_response_scale", frequency_response_scale,
             "include_rf_phase", (int32_t)include_rf_phase,
             "rf_phase_Kp", rf_phase_Kp, "rf_phase_Ki", rf_phase_Ki, "rf_phase_Kd", rf_phase_Kd,
             "rf_phase_limit", rf_phase_limit,
+            "clamp_filter_at_limit", (int32_t)clamp_filter_at_limit,
+            "corrector_resolution", corrector_resolution, "frequency_resolution", frequency_resolution,
+            "rf_phase_resolution", rf_phase_resolution,
             "rf_phase_response_scale", rf_phase_response_scale,
             "subtract_dispersion", (int32_t)subtract_dispersion, NULL) ||
         !SDDS_SetParameters(&SDDS_fofb, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE,
@@ -1927,8 +2058,8 @@ void setupFastOrbitFeedback(NAMELIST_TEXT *nltext, RUN *run, VARY *control, LINE
             "bpm_filter_file", bpm_filter_file ? bpm_filter_file : "",
             "steering_filter_file", steering_filter_file ? steering_filter_file : "",
             "rf_phase_filter_file", rf_phase_filter_file ? rf_phase_filter_file : "",
-            "rf_frequency_filter_file", rf_frequency_filter_file ? rf_frequency_filter_file : "",
-            "rf_bpm_filter_file", rf_bpm_filter_file ? rf_bpm_filter_file : "",
+            "frequency_filter_file", frequency_filter_file ? frequency_filter_file : "",
+            "frequency_bpm_filter_file", frequency_bpm_filter_file ? frequency_bpm_filter_file : "",
             "output", output ? output : "",
             "center_on_orbit", (int32_t)center_on_orbit,
             "center_momentum_also", (int32_t)center_momentum_also,
@@ -1947,6 +2078,137 @@ void setupFastOrbitFeedback(NAMELIST_TEXT *nltext, RUN *run, VARY *control, LINE
 }
 
 /* ------------------------------------------------------------------ */
+/* Setpoint resolution: the controller computes setpoints at full precision, but the value SENT to
+   an actuator is rounded so that its change from the initial value is a whole number of
+   resolution steps, sent = base + n*res.  res <= 0 returns the setpoint unchanged, so the default
+   (no resolution) is bit-identical.  The allowed range of n (sent within the actuator's limit) is
+   computed once at setup by fofbPrepareQuantization; the per-turn functions only clamp n into it. */
+
+/* Largest ratio of value scale to resolution accepted (2^50): finer steps are not representable
+   relative to the values involved, and the step-count range would not fit exactly in a double. */
+#define FOFB_MAX_RESOLUTION_STEPS 1125899906842624.0
+
+/* Range [*nLo, *nHi] of step counts n for which base + n*res lies within the limit window
+   |sent - limitRef| <= limitVal, tested with the same arithmetic that forms the sent value.
+   Requires finite inputs with scale/res <= FOFB_MAX_RESOLUTION_STEPS (checked by the caller), so
+   the division estimates are within a step or two and the bounded corrections always finish.
+   Returns 0 if no grid point lies in the window (possible only when base itself is outside it,
+   i.e. a corrector whose initial kick exceeds corrector_limit, with a coarse resolution). */
+static long fofbQuantizeRange(double base, double res, double limitVal, double limitRef, double *nLo, double *nHi) {
+  double lo = limitRef - limitVal, hi = limitRef + limitVal;
+  long k;
+  *nLo = ceil((lo - base) / res);
+  *nHi = floor((hi - base) / res);
+  /* correct the estimates for rounding in the divisions (at most a few steps; bounded) */
+  for (k = 0; k < 4 && base + res * (*nLo) < lo; k++)
+    *nLo += 1;
+  for (k = 0; k < 4 && base + res * (*nLo - 1) >= lo; k++)
+    *nLo -= 1;
+  for (k = 0; k < 4 && base + res * (*nHi) > hi; k++)
+    *nHi -= 1;
+  for (k = 0; k < 4 && base + res * (*nHi + 1) <= hi; k++)
+    *nHi += 1;
+  return *nLo <= *nHi;
+}
+
+/* Setup-time validation and range for one actuator with resolution res > 0.  Stops with an error
+   (naming the actuator by 'what') if the resolution is too fine for the values involved, or if no
+   reachable setpoint lies within the limit.  All inputs are already known to be finite. */
+static void fofbPrepareQuantization(const char *what, double base, double res, double limitVal, double limitRef,
+                                    double *nLo, double *nHi, short *hasRange) {
+  double scale = fabs(base);
+  char msg[1024];
+  *hasRange = 0;
+  *nLo = *nHi = 0;
+  if (res <= 0)
+    return;
+  if (limitVal > 0)
+    scale = MAX(scale, MAX(fabs(limitRef - limitVal), fabs(limitRef + limitVal)));
+  if (scale / res > FOFB_MAX_RESOLUTION_STEPS) {
+    snprintf(msg, sizeof(msg),
+             "fast_orbit_feedback: the resolution %.6g of %s is too fine for its values (initial value %.6g, "
+             "limit %.6g): more than 2^50 steps span them, so the steps cannot be represented.  Use a coarser "
+             "resolution (0 means none), or a smaller limit (0 means none).",
+             res, what, base, limitVal);
+    bombElegant(msg, NULL);
+  }
+  if (limitVal <= 0)
+    return;
+  if (!fofbQuantizeRange(base, res, limitVal, limitRef, nLo, nHi)) {
+    snprintf(msg, sizeof(msg),
+             "fast_orbit_feedback: %s starts at %.6g, outside its limit (%.6g about %.6g), and with resolution "
+             "%.6g no reachable setpoint (initial value + n*resolution) lies within the limit.  Use a finer "
+             "resolution, a larger limit, or an initial value within the limit.",
+             what, base, limitVal, limitRef, res);
+    bombElegant(msg, NULL);
+  }
+  *hasRange = 1;
+}
+
+/* The rounded step count is clamped into the range prepared at setup, so the sent value never
+   exceeds the limit, even when base is outside the window (the window is about limitRef, which for
+   correctors is zero rather than the initial kick). */
+static double fofbQuantizeSetpoint(double u, double base, double res, short hasRange, double nLo, double nHi) {
+  double n;
+  if (res <= 0)
+    return u;
+  n = round((u - base) / res);
+  if (hasRange) {
+    if (n > nHi)
+      n = nHi;
+    else if (n < nLo)
+      n = nLo;
+  }
+  return base + res * n;
+}
+
+/* limit (and its reference) that updateSetpoints clamps actuator i against */
+static void fofbActuatorLimit(FOFB_PLANE *plane, long i, double *limitVal, double *limitRef) {
+  if (i == plane->freqIndex) {
+    *limitVal = frequency_limit;
+    *limitRef = plane->base[i];
+  } else if (i == plane->phaseIndex) {
+    *limitVal = rf_phase_limit;
+    *limitRef = plane->base[i];
+  } else {
+    *limitVal = corrector_limit;
+    *limitRef = 0;
+  }
+}
+
+/* With clamp_filter_at_limit, the actuator-filter output (the value actually applied) is held within
+   the same limit window as the command.  The window is widened to include the sent value, so the
+   applied value never goes further outside the limit than the command itself (only a corrector
+   whose initial kick exceeds corrector_limit is sent outside the window, until its first update).
+   The filter's internal state is untouched: this models an actuator that saturates. */
+static double fofbClampApplied(double applied, double sent, double limitVal, double limitRef) {
+  double lo, hi;
+  if (!clamp_filter_at_limit || limitVal <= 0)
+    return applied;
+  lo = MIN(limitRef - limitVal, sent);
+  hi = MAX(limitRef + limitVal, sent);
+  if (applied > hi)
+    return hi;
+  if (applied < lo)
+    return lo;
+  return applied;
+}
+
+/* value actually sent to actuator i (setpoint after the resolution rounding) */
+static double fofbSentSetpoint(FOFB_PLANE *plane, long i) {
+  if (plane->res[i] <= 0)
+    return plane->u[i];
+  return fofbQuantizeSetpoint(plane->u[i], plane->base[i], plane->res[i], plane->resHasRange[i], plane->resNLo[i],
+                              plane->resNHi[i]);
+}
+
+/* rf frequency sent to the cavities (rfU after frequency_resolution rounding about rfBase) */
+static double fofbSentFrequency(FOFB_PLANE *plane) {
+  return fofbQuantizeSetpoint(plane->rfU, plane->rfBase, frequency_resolution, plane->rfResHasRange,
+                              plane->rfResNLo, plane->rfResNHi);
+}
+
+/* ------------------------------------------------------------------ */
 /* per-turn hook: advance each actuator's applied kick one z-transform step
    toward its held setpoint u[].  Called from do_tracking's pass loop.
    Returns nonzero if any element matrix was changed. */
@@ -1961,11 +2223,17 @@ long fofbUpdateActuators(LINE_LIST *beamline, RUN *run, long i_pass) {
       double delta, applied, *pval;
       if (i == plane->freqIndex)
         continue; /* applied below through rfU, shared with the separate frequency loop */
-      delta = plane->u[i] - plane->base[i];
-      if (plane->nActFilter[i] > 0)
-        applied = plane->base[i] + applyIIRFilterCascade(plane->actFilter[i], plane->nActFilter[i], delta);
-      else
-        applied = plane->u[i]; /* no step response -> setpoint applied immediately */
+      {
+        double sent = fofbSentSetpoint(plane, i); /* == u[i] when there is no resolution */
+        delta = sent - plane->base[i];
+        if (plane->nActFilter[i] > 0) {
+          double limitVal, limitRef;
+          applied = plane->base[i] + applyIIRFilterCascade(plane->actFilter[i], plane->nActFilter[i], delta);
+          fofbActuatorLimit(plane, i, &limitVal, &limitRef);
+          applied = fofbClampApplied(applied, sent, limitVal, limitRef);
+        } else
+          applied = sent; /* no step response -> setpoint applied immediately */
+      }
       if (applied == plane->lastApplied[i])
         continue;
 
@@ -2008,25 +2276,40 @@ long fofbUpdateActuators(LINE_LIST *beamline, RUN *run, long i_pass) {
     /* standalone RF-frequency knob (NOT in CM->ncor): ramp rfU through its optional actuator
        filter every turn (a zero-order hold between the slow-cadence updates), then write the
        common fractional detuning applied/rfBase to every selected cavity.  The RFCA reads freq
-       live from p_elem during tracking, so no matrix recompute is needed; but a bare freq write
-       would leave phase_fiducial (= -omega_old*t0) stale, so rescale it by the frequency ratio
-       to hold the fiducial time t0 fixed (subtlety (a)).  Does NOT set changed=1. */
+       live from p_elem during tracking, so no matrix recompute is needed.  The cavity phase is
+       phase_fiducial + omega*t, so a bare frequency write would make the phase jump by
+       domega*t, growing with the elapsed time t (and so would holding t0 = -phase_fiducial/omega
+       fixed).  A real rf source changes frequency without a phase jump, so each cavity adds
+       -domega*t_s to its phase (rfcaNoteFrequencyChange), with t_s the laboratory time at the start of
+       this pass (rfClock), keeping the phase continuous there.  The same shift applies with and without CHANGE_T, since t_s is
+       laboratory time; the CHANGE_T compensation is unaffected.  Does NOT set changed=1. */
     if (plane->nRF > 0) {
-      double delta = plane->rfU - plane->rfBase;
+      double sent = fofbSentFrequency(plane); /* == rfU when there is no frequency_resolution */
+      double delta = sent - plane->rfBase;
+      /* advance the laboratory clock to the start of this pass at the frequency in effect since the last one */
+      if (plane->rfClockPass < 0)
+        plane->rfClock = plane->rfClock0 + i_pass * plane->rfTrev0;
+      else if (i_pass > plane->rfClockPass)
+        plane->rfClock += (i_pass - plane->rfClockPass) * plane->rfTrev0 *
+                          (plane->rfLastApplied ? plane->rfBase / plane->rfLastApplied : 1.0);
+      plane->rfClockPass = i_pass;
       double applied = (plane->nRfActFilter > 0)
                          ? plane->rfBase + applyIIRFilterCascade(plane->rfActFilter, plane->nRfActFilter, delta)
-                         : plane->rfU;
+                         : sent;
+      if (plane->nRfActFilter > 0)
+        applied = fofbClampApplied(applied, sent, frequency_limit, plane->rfBase);
       if (applied != plane->rfLastApplied) {
-        double fidRatio = (plane->rfLastApplied != 0) ? applied / plane->rfLastApplied : 1.0;
         double frac = (plane->rfBase != 0) ? applied / plane->rfBase : 1.0;
         long k;
         for (k = 0; k < plane->nRF; k++) {
-          RFCA *rfca = (RFCA *)(plane->rfElem[k]->p_elem);
-          *((double *)(plane->rfElem[k]->p_elem + plane->rfFreqOffset[k])) = plane->rfBaseFreq[k] * frac;
-          if (rfca->fiducial_seen) {
-            rfca->phase_fiducial *= fidRatio; /* preserves t0 = -phase_fiducial/omega */
-            set_phase_reference(rfca->phase_reference, rfca->phase_fiducial);
-          }
+          ELEMENT_LIST *eptr = plane->rfElem[k];
+          RFCA *rfca = eptr->type == T_RFCW ? &((RFCW *)eptr->p_elem)->rfca : (RFCA *)eptr->p_elem;
+          double *freq = (double *)(eptr->p_elem + plane->rfFreqOffset[k]);
+          double dOmega = PIx2 * (plane->rfBaseFreq[k] * frac - *freq);
+          *freq = plane->rfBaseFreq[k] * frac;
+          /* phase continuous at the start of this pass; kept in the cavity, not its (possibly shared) phase
+             reference, so each cavity gets its own correction whoever set the reference */
+          rfcaNoteFrequencyChange(rfca, dOmega, plane->rfClock);
         }
         plane->rfLastApplied = applied;
       }
@@ -2079,7 +2362,7 @@ static void updateSetpoints(FOFB_PLANE *plane, double *rmsOrbit, double *maxCorr
      (bpm_filter_file readout), computed whenever an RF energy actuator is active (phase
      column, or frequency in either mode).  DIAGNOSTIC-ONLY: no actuator command is taken from
      it -- the RF commands come from the deadbeat solve below or from updateRFLoop (which, in
-     the separate-loop mode, reads the rf_bpm_filter_file signal instead).  sums->centroid
+     the separate-loop mode, reads the frequency_bpm_filter_file signal instead).  sums->centroid
      (hence xTick) is already MPI_Allreduce'd, so delta_est is bit-identical on every rank. */
   if (plane->coord == 0 && (plane->rfPhaseActive || plane->nRF > 0)) {
     double sxe = 0, see = 0;
@@ -2154,7 +2437,7 @@ static void updateSetpoints(FOFB_PLANE *plane, double *rmsOrbit, double *maxCorr
       Kp = plane->rfKp;
       Ki = plane->rfKi;
       Kd = plane->rfKd;
-      limitVal = rf_frequency_limit;
+      limitVal = frequency_limit;
       limitRef = plane->base[i];
     } else if (isPhase) {
       /* RF-phase class: gains energy_*, and the limit is a phase excursion about the base
@@ -2195,7 +2478,7 @@ static void updateSetpoints(FOFB_PLANE *plane, double *rmsOrbit, double *maxCorr
     if (!isPhase && !isFreq) {
       /* MaxCorr* reports the steering excursion (rad); the RF-phase command is a
          different quantity and is excluded here. */
-      applied = fabs(plane->u[i] - plane->base[i]);
+      applied = fabs(fofbSentSetpoint(plane, i) - plane->base[i]);
       if (applied > maxc)
         maxc = applied;
     }
@@ -2208,11 +2491,11 @@ static void updateSetpoints(FOFB_PLANE *plane, double *rmsOrbit, double *maxCorr
 
 /* ------------------------------------------------------------------ */
 /* SLOW RF-frequency loop: a scalar PID on the standalone RF-frequency matrix, run only when
-   the cadence gate fires (every rf_update_multiplier fast iterations).  It acts on the
-   NOTCH-FILTERED full orbit (xTickRF, which == the raw x reading when no rf_bpm_filter_file
+   the cadence gate fires (every frequency_update_multiplier fast iterations).  It acts on the
+   NOTCH-FILTERED full orbit (xTickRF, which == the raw x reading when no frequency_bpm_filter_file
    is set) to null the DC dispersive orbit without being destabilized by the synchrotron line.
    The scalar error e = (Trf*Q_rf)[0] is in Hz; the held frequency rfU is clamped to
-   |rfU-rfBase| <= rf_frequency_limit with the same back-calculation anti-windup as the
+   |rfU-rfBase| <= frequency_limit with the same back-calculation anti-windup as the
    correctors.  Runs on ALL ranks (xTickRF is MPI_Allreduce'd), so rfU is bit-identical. */
 
 static void updateRFLoop(FOFB_PLANE *plane, long *nPegged) {
@@ -2238,8 +2521,8 @@ static void updateRFLoop(FOFB_PLANE *plane, long *nPegged) {
     plane->rfIacc += plane->rfKi * e;
   uProp = plane->rfBase + plane->rfKp * e + plane->rfKd * d;
   uNew = uProp + plane->rfIacc;
-  if (rf_frequency_limit > 0 && fabs(uNew - plane->rfBase) > rf_frequency_limit) {
-    double lim = plane->rfBase + (uNew > plane->rfBase ? 1.0 : -1.0) * rf_frequency_limit;
+  if (frequency_limit > 0 && fabs(uNew - plane->rfBase) > frequency_limit) {
+    double lim = plane->rfBase + (uNew > plane->rfBase ? 1.0 : -1.0) * frequency_limit;
     if (anti_windup)
       plane->rfIacc = lim - uProp;
     uNew = lim;
@@ -2336,10 +2619,29 @@ static void fofbCheckModulationConflicts(RUN *run) {
 
 /* ------------------------------------------------------------------ */
 
+/* Mean laboratory time t = s/(beta*c) of the beam particles, over all ranks.  Called before the first
+   do_tracking call, when the CHANGE_T clock is zero, so the particle time is laboratory time. */
+static double fofbBeamCentroidTime(double **part, long np, double p0) {
+  double sum[2] = {0, 0};
+  long i;
+  for (i = 0; i < np; i++) {
+    sum[0] += part[i][4] / (c_mks * beta_from_delta(p0, part[i][5]));
+    sum[1] += 1;
+  }
+#if USE_MPI
+  {
+    double sumGlobal[2];
+    MPI_Allreduce(sum, sumGlobal, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    sum[0] = sumGlobal[0];
+    sum[1] = sumGlobal[1];
+  }
+#endif
+  return sum[1] > 0 ? sum[0] / sum[1] : 0;
+}
+
 long doFastOrbitFeedback(RUN *run, VARY *control, LINE_LIST *beamline, BEAM *beam, OUTPUT_FILES *output_files) {
   long i_step, ip, passOffset = 0;
   double pCentral, finalCharge = 0;
-  double clockBase = 0.0;
   unsigned long baseFlags, savedBeamlineFidFlag;
 
   if (!fofbSetupDone)
@@ -2350,6 +2652,20 @@ long doFastOrbitFeedback(RUN *run, VARY *control, LINE_LIST *beamline, BEAM *bea
 
   pCentral = run->p_central;
   fofbActive = 1;
+
+  /* Start the RF-frequency actuator's laboratory clock at the mean arrival time of the beam, which
+     need not be zero: the phase-continuous frequency update holds the cavity phase fixed at rfClock,
+     so it must be the time at which the beam actually passes. */
+  if (planeData[0].nRF > 0 || planeData[1].nRF > 0) {
+    double tCentroid = fofbBeamCentroidTime(beam->particle, beam->n_to_track, run->p_central);
+    for (ip = 0; ip < 2; ip++) {
+      planeData[ip].rfClock0 = tCentroid;
+      planeData[ip].rfClockPass = -1;
+    }
+    if (verbosity && FOFB_IS_MASTER)
+      printf("fast_orbit_feedback: RF-frequency actuator clock starts at the beam centroid time %.15e s\n",
+             tCentroid);
+  }
   fofbTotalPasses = passes_between_updates * control->n_steps;
 
   /* Unlike &track (one do_tracking call per step), FOFB tracks ONE persistent beam
@@ -2417,22 +2733,18 @@ long doFastOrbitFeedback(RUN *run, VARY *control, LINE_LIST *beamline, BEAM *bea
              (FIDUCIAL_BEAM_SEEN + RESTRICT_FIDUCIALIZATION +
               LINEAR_CHROMATIC_MATRIX + LONGITUDINAL_RING_ONLY));
 
-    /* FOFB tracks one persistent beam across n_steps do_tracking calls, but each
-       do_tracking call resets the tracking clock accumulator (do_tracking.c
-       resetTrackingClock()).  Standard &track makes a single do_tracking call, so its
-       CHANGE_T/step_frequency macro-time offset accumulates continuously over all passes.
-       To reproduce that continuity here, seed each step's base with the total macro time
-       elapsed through the previous step; the upcoming do_tracking zeroes the accumulator
-       before any consumer (e.g. applyElementModulations) reads trackingClockOffset(), so
-       the offset stays continuous across step boundaries instead of sawtoothing to 0. */
-    setTrackingClockBase(clockBase);
+    /* FOFB tracks one persistent beam across n_steps do_tracking calls.  Standard &track makes a
+       single do_tracking call, so its CHANGE_T macro-time offset accumulates continuously over all
+       passes.  To reproduce that, the clock base is zero throughout (as before, FOFB does not apply
+       a step_frequency offset), step 0 starts the clock afresh, and later steps continue it. */
+    if (i_step == 0)
+      setTrackingClockBase(0.0);
+    else
+      flags |= CONTINUE_TRACKING_RUN;
 
     nLeft = do_tracking(beam, NULL, 0, NULL, beamline, &pCentral, beam->accepted, NULL, NULL, NULL,
                         run, i_step, flags, passes_between_updates, passOffset, NULL, NULL, &finalCharge, NULL, NULL);
 
-    /* capture this step's accumulated macro time (base + per-step accum) so the next
-       step continues from it */
-    clockBase = trackingClockOffset();
 
     /* Terminate cleanly if the beam has been completely lost.  FOFB tracks one
        persistent beam across all n_steps; once no particles survive, every
@@ -2482,7 +2794,7 @@ long doFastOrbitFeedback(RUN *run, VARY *control, LINE_LIST *beamline, BEAM *bea
     /* run the SLOW RF-frequency loop only on the decimated cadence.  Gate on i_step (identical
        across MPI ranks) so the update instants are deterministic. */
     if (include_rf_frequency && planeData[0].active &&
-        ((i_step + 1) % rf_update_multiplier) == 0) {
+        ((i_step + 1) % frequency_update_multiplier) == 0) {
       long rfpeg = 0;
       updateRFLoop(&planeData[0], &rfpeg);
       xpeg += rfpeg;
@@ -2510,7 +2822,7 @@ long doFastOrbitFeedback(RUN *run, VARY *control, LINE_LIST *beamline, BEAM *bea
       }
       if (fofbHasDfrfColumn) {
         double dfrf = (planeData[0].active && planeData[0].nRF > 0)
-                        ? planeData[0].rfU - planeData[0].rfBase
+                        ? fofbSentFrequency(&planeData[0]) - planeData[0].rfBase
                         : 0.0;
         if (!SDDS_SetRowValues(&SDDS_fofb, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE, i_step,
                                "DeltaFrf", dfrf, NULL)) {
@@ -2520,7 +2832,8 @@ long doFastOrbitFeedback(RUN *run, VARY *control, LINE_LIST *beamline, BEAM *bea
       }
       if (fofbHasPhaseColumns) {
         double dphase = (planeData[0].active && planeData[0].phaseIndex >= 0)
-                          ? planeData[0].u[planeData[0].phaseIndex] - planeData[0].base[planeData[0].phaseIndex]
+                          ? fofbSentSetpoint(&planeData[0], planeData[0].phaseIndex) -
+                                planeData[0].base[planeData[0].phaseIndex]
                           : 0.0;
         if (!SDDS_SetRowValues(&SDDS_fofb, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE, i_step,
                                "DeltaPhase", dphase, NULL)) {
@@ -2609,6 +2922,10 @@ static void freePlane(FOFB_PLANE *plane) {
   free(plane->ePrev);
   free(plane->lastApplied);
   free(plane->actPegged);
+  free(plane->res);
+  free(plane->resNLo);
+  free(plane->resNHi);
+  free(plane->resHasRange);
   free(plane->kickOffset);
   free(plane->actFilter);
   free(plane->nActFilter);
@@ -2707,6 +3024,11 @@ void finishFastOrbitFeedback(void) {
   freeSteeringList(&fofbSL[1]);
   freeSteeringList(&fofbRFsl);
   freeSteeringList(&fofbRFPhasesl);
+  if (fofbSLRes[0])
+    free(fofbSLRes[0]);
+  if (fofbSLRes[1])
+    free(fofbSLRes[1]);
+  fofbSLRes[0] = fofbSLRes[1] = NULL;
   fofbSLDeclared[0] = fofbSLDeclared[1] = 0;
   fofbRFDeclared = 0;
   fofbRFPhaseDeclared = 0;
