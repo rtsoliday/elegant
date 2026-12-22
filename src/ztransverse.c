@@ -544,9 +544,9 @@ void set_up_ztransverse(ZTRANSVERSE *ztransverse, RUN *run, long pass, long part
     ztransverse->Z[1] = tmalloc(sizeof(**(ztransverse->Z)) * ztransverse->n_bins);
     /* df is the frequency spacing normalized to the resonant frequency */
     df = 1 / (ztransverse->n_bins * ztransverse->bin_size) / (ztransverse->freq);
-    /* DC term of Z is pure real */
-    ztransverse->Z[0][0] = 2 * ztransverse->Rs / ztransverse->Q;
-    ztransverse->Z[1][0] = 2 * ztransverse->Rs / ztransverse->Q;
+    /* DC term of Z is pure real: Z(0) = Rs/Q (limit of the expression below as w->0) */
+    ztransverse->Z[0][0] = ztransverse->Rs / ztransverse->Q;
+    ztransverse->Z[1][0] = ztransverse->Rs / ztransverse->Q;
     for (i = 1; i < nfreq - 1; i++) {
       term = ztransverse->Q * (i * df - 1.0 / (i * df));
       /* imaginary part of Z */
@@ -556,11 +556,11 @@ void set_up_ztransverse(ZTRANSVERSE *ztransverse, RUN *run, long pass, long part
       ztransverse->Z[0][2 * i - 1] = ztransverse->Z[1][2 * i - 1] =
         term * ztransverse->Z[0][2 * i];
     }
-    /* Nyquist term--real part of Z only */
-    term = ztransverse->Q * (1.0 / (nfreq * df) - nfreq * df);
+    /* Nyquist term (i = nfreq-1 = n_bins/2)--real part of Z only, same formula as above */
+    term = ztransverse->Q * ((nfreq - 1) * df - 1.0 / ((nfreq - 1) * df));
     ztransverse->Z[0][ztransverse->n_bins - 1] =
       ztransverse->Z[1][ztransverse->n_bins - 1] =
-        -term * ztransverse->Rs / (nfreq * df) / (1 + term * term);
+        -term * ztransverse->Rs / ((nfreq - 1) * df) / (1 + term * term);
     df *= ztransverse->freq;
   } else {
     double *ZReal[2], *ZImag[2], *freqData;
