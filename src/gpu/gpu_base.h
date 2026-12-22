@@ -1154,6 +1154,7 @@ typedef struct GPU_LSRMDLTR_DATA {
   double Ef0Laser, laserW0, ZRayleigh, laserPhase, laserX0, laserY0, laserZ0, laserTilt;
   double poleFactor1, poleFactor2, poleFactor3, t0, Zend, Zcenter, tolerance;
   double pCentral, gammaCentral, radCoef, cMks, eMks, meMks;
+  double rigidityCentral; /* P_central*particleMass*c/particleCharge, for 1/rho^2 in the radiation step */
   long periods, nSteps, tProfilePoints, maxLoops;
   int laserM, laserN, helical, fieldCode, synchRad, laserOn;
   const double *timeValue, *amplitudeValue;
@@ -1253,8 +1254,8 @@ long gpuOmpTrackingRequested(long particles);
 long gpuOmpLightLoopRequested(long particles);
 /* The one count of host threads: -ompThreads if given, else OMP_NUM_THREADS if set, else 1 */
 void gpuSetHostThreads(long threads, const char *source);
-/* True while a frequency-map batch is tracked whose RF references elegant would set again for each
- * particle on each turn; see gpu_batched_tune_own_rf_reference() */
+/* True while a frequency-map batch is tracked whose RF references elegant would set from each particle
+ * on its first turn; see gpu_batched_tune_own_rf_reference() */
 long gpuTuneOwnRfReference(void);
 long gpuOmpTrackingEnabled(long particles);
 long gpuOmpTrackingScopeActive(void);
@@ -1278,6 +1279,9 @@ void gpuChooseSmallBeamThresholds(void *beamline, void *firstElement, long nPart
 /* Notes whether a MAXAMP check follows the next element */
 void gpuSetAfterElementAperture(long active);
 void gpuBaseDealloc(void);
+/* Bracket a nested do_tracking() call: it runs on the CPU and leaves the outer call's CUDA context alone */
+void gpuNestedTrackingBegin(void);
+void gpuNestedTrackingEnd(void);
 void gpuDisableForRun(const char *reason);
 /* Whether do_tracking() must call the GPU layer at each element of this tracking call */
 long gpuElementHooksNeeded(void);
