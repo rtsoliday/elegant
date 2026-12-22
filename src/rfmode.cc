@@ -736,8 +736,20 @@ void track_through_rfmode(
           double omegaFactor;
           ib = find_nearby_array_entry(rfmode->tFreq, rfmode->nFreq, tLookup);
           omega *= (omegaFactor = linear_interpolation(rfmode->fFreq, rfmode->tFreq, rfmode->nFreq, tLookup, ib));
-          /* keeps stored energy constant for constant R/Q */
-          rfmode->V *= sqrt(omegaFactor);
+          /* keeps stored energy constant for constant R/Q.  Rescale only by the change of the
+             frequency factor since the previous lookup; the first lookup after set-up is the
+             reference (no jump), and a constant factor leaves V unchanged.  In the serial build an
+             empty bucket has a fictitious tmean=0, so it must neither rescale nor set the reference;
+             under MPI globally empty buckets were skipped above, and a worker with no local
+             particles still has the global tmean and must stay in step with the others. */
+#if !USE_MPI
+          if (np)
+#endif
+          {
+            if (rfmode->last_omegaFactor > 0)
+              rfmode->V *= sqrt(omegaFactor / rfmode->last_omegaFactor);
+            rfmode->last_omegaFactor = omegaFactor;
+          }
         }
         Q = rfmode->Q / (1 + rfmode->beta);
         if (rfmode->nQ) {
@@ -1259,7 +1271,7 @@ void set_up_rfmode(RFMODE *rfmode, char *element_name, double element_z, long n_
   if (rfmode->initialized)
     return;
 
-  rfmode->V = rfmode->Vr = rfmode->Vi = rfmode->last_t = rfmode->last_phase = rfmode->last_omega = rfmode->last_Q = 0;
+  rfmode->V = rfmode->Vr = rfmode->Vi = rfmode->last_t = rfmode->last_phase = rfmode->last_omegaFactor = rfmode->last_Q = 0;
   rfmode->last_clockOffset = 0;
   rfmode->last_clockPhase = 0;
   rfmode->last_clockPhaseRes = 0;
@@ -1442,6 +1454,9 @@ void set_up_rfmode(RFMODE *rfmode, char *element_name, double element_z, long n_
     for (i = 1; i < rfmode->nFreq; i++)
       if (rfmode->tFreq[i - 1] > rfmode->tFreq[i])
         bombElegant((char *)"time values are not monotonically increasing in RFMODE frequency waveform", NULL);
+    for (i = 0; i < rfmode->nFreq; i++)
+      if (!(rfmode->fFreq[i] > 0))
+        bombElegant((char *)"frequency factors must be positive in RFMODE frequency waveform", NULL);
     tfree(data.xlab);
     tfree(data.ylab);
     tfree(data.title);
@@ -1654,8 +1669,14 @@ void runBinlessRfMode(
     double omegaFactor;
     ib = find_nearby_array_entry(rfmode->tFreq, rfmode->nFreq, tLookup);
     omega *= (omegaFactor = linear_interpolation(rfmode->fFreq, rfmode->tFreq, rfmode->nFreq, tLookup, ib));
-    /* keeps stored energy constant for constant R/Q */
-    rfmode->V *= sqrt(omegaFactor);
+    /* keeps stored energy constant for constant R/Q.  Rescale only by the change of the
+       frequency factor since the previous lookup; the first lookup after set-up is the
+       reference (no jump).  Skip when there are no particles (tmean is undefined). */
+    if (np) {
+      if (rfmode->last_omegaFactor > 0)
+        rfmode->V *= sqrt(omegaFactor / rfmode->last_omegaFactor);
+      rfmode->last_omegaFactor = omegaFactor;
+    }
   }
   Q = rfmode->Q / (1 + rfmode->beta);
   if (rfmode->nQ) {
@@ -1752,9 +1773,8 @@ void runBinlessRfMode(
       }
     }
     if (pass == n_passes - 1) {
-      free(rfmode->SDDSrec);
-      rfmode->SDDSrec = NULL;
-      if (!SDDS_Terminate(rfmode->SDDSrec)) {
+      /* as in the binned path: flush the page but keep the file open for later steps */
+      if (!SDDS_UpdatePage(rfmode->SDDSrec, FLUSH_TABLE)) {
         SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors);
         SDDS_Bomb((char *)"problem writing data for RFMODE record file");
       }
