@@ -15,10 +15,39 @@
 
 #define MAXBUF 32768
 
+/* Gradient (or sextupole strength) per unit field length of a multipole element as tracking applies it
+ * (FSE, BORE, LEFFECTIVE; see multipoleStrengths()).  For a zero-length element, the stored value
+ * with FSE. */
+static double exportQuadK1(ELEMENT_LIST *eptr, MULTIPOLE_STRENGTHS *ms) {
+  multipoleStrengths(eptr, eptr->Pref_input, ms);
+  if (ms->fieldLength > 0)
+    return ms->K1L / ms->fieldLength;
+  if (eptr->type == T_QUAD)
+    return ((QUAD *)eptr->p_elem)->k1 * (1 + ((QUAD *)eptr->p_elem)->fse);
+  return kquadK1((KQUAD *)eptr->p_elem, eptr->Pref_input) * (1 + ((KQUAD *)eptr->p_elem)->fse);
+}
+
+static double exportSextK2(ELEMENT_LIST *eptr) {
+  MULTIPOLE_STRENGTHS ms;
+  multipoleStrengths(eptr, eptr->Pref_input, &ms);
+  if (ms.fieldLength > 0)
+    return ms.K2L / ms.fieldLength;
+  if (eptr->type == T_SEXT)
+    return ((SEXT *)eptr->p_elem)->k2 * (1 + ((SEXT *)eptr->p_elem)->fse);
+  return ((KSEXT *)eptr->p_elem)->k2 * (1 + ((KSEXT *)eptr->p_elem)->fse);
+}
+
+/* Length of each field-free end region of a QUAD/KQUAD with LEFFECTIVE>0 and different from L, else 0.
+ * As in tracking, LEFFECTIVE>L gives negative end drifts. */
+static double exportQuadEndLength(ELEMENT_LIST *eptr, MULTIPOLE_STRENGTHS *ms) {
+  double length = eptr->type == T_QUAD ? ((QUAD *)eptr->p_elem)->length : ((KQUAD *)eptr->p_elem)->length;
+  if (ms->fieldLength > 0 && ms->fieldLength != length)
+    return (length - ms->fieldLength) / 2;
+  return 0;
+}
+
 void convert_to_mad8(char *outputfile, LINE_LIST *beamline, char *header_file, char *ender_file) {
   ELEMENT_LIST *eptr;
-  QUAD *quad;
-  KQUAD *kquad;
   SEXT *sext;
   KSEXT *ksext;
   BEND *bend;
@@ -57,15 +86,23 @@ void convert_to_mad8(char *outputfile, LINE_LIST *beamline, char *header_file, c
     if (hadd(hash_table, (unsigned char*)name, strlen(name), NULL) == TRUE) {
       switch (eptr->type) {
       case T_QUAD:
-        quad = (QUAD *)eptr->p_elem;
-        sprintf(s, "%s: QUAD,L=%.15g,K1=%.15g,TILT=%.15g",
-                name, quad->length, quad->k1, quad->tilt);
+      case T_KQUAD: {
+        /* As tracking: K1 with FSE (and B/BORE for KQUAD) over the field region; with LEFFECTIVE>0 (and not L) the
+         * quadrupole becomes a LINE of a hard-edge body of length LEFFECTIVE between field-free drifts,
+         * which preserves the matrix */
+        MULTIPOLE_STRENGTHS ms;
+        double K1 = exportQuadK1(eptr, &ms), lEnd = exportQuadEndLength(eptr, &ms);
+        if (lEnd != 0) {
+          sprintf(s, "%s_D: DRIF,L=%.15g", name, lEnd);
+          print_with_continuation(fp, s, 79, ',', "&");
+          sprintf(s, "%s_Q: QUAD,L=%.15g,K1=%.15g,TILT=%.15g", name, ms.fieldLength, K1, ms.tilt);
+          print_with_continuation(fp, s, 79, ',', "&");
+          sprintf(s, "%s: LINE=(%s_D,%s_Q,%s_D)", name, name, name, name);
+        } else
+          sprintf(s, "%s: QUAD,L=%.15g,K1=%.15g,TILT=%.15g",
+                  name, ms.fieldLength, K1, ms.tilt);
         break;
-      case T_KQUAD:
-        kquad = (KQUAD *)eptr->p_elem;
-        sprintf(s, "%s: QUAD,L=%.15g,K1=%.15g,TILT=%.15g",
-                name, kquad->length, kquad->k1, kquad->tilt);
-        break;
+      }
       case T_SBEN:
         bend = (BEND *)eptr->p_elem;
         sprintf(s, "%s: SBEN,L=%.15g,ANGLE=%.15g,K1=%.15g,E1=%.15g,E2=%.15g,TILT=%.15g,HGAP=%.15g,FINT=%.15g",
@@ -100,12 +137,12 @@ void convert_to_mad8(char *outputfile, LINE_LIST *beamline, char *header_file, c
       case T_SEXT:
         sext = (SEXT *)eptr->p_elem;
         sprintf(s, "%s: SEXT,L=%.15g,K2=%.15g,TILT=%.15g",
-                name, sext->length, sext->k2, sext->tilt);
+                name, sext->length, exportSextK2(eptr), sext->tilt);
         break;
       case T_KSEXT:
         ksext = (KSEXT *)eptr->p_elem;
         sprintf(s, "%s: SEXT,L=%.15g,K2=%.15g,TILT=%.15g",
-                name, ksext->length, ksext->k2, ksext->tilt);
+                name, ksext->length, exportSextK2(eptr), ksext->tilt);
         break;
       case T_HCOR:
         hcor = (HCOR *)eptr->p_elem;
@@ -206,8 +243,6 @@ void convert_to_mad8(char *outputfile, LINE_LIST *beamline, char *header_file, c
 
 void convert_to_sad(char *outputfile, LINE_LIST *beamline, char *header_file, char *ender_file) {
   ELEMENT_LIST *eptr;
-  QUAD *quad;
-  KQUAD *kquad;
   SEXT *sext;
   KSEXT *ksext;
   BEND *bend;
@@ -246,15 +281,21 @@ void convert_to_sad(char *outputfile, LINE_LIST *beamline, char *header_file, ch
     if (hadd(hash_table, (unsigned char*)name, strlen(name), NULL) == TRUE) {
       switch (eptr->type) {
       case T_QUAD:
-        quad = (QUAD *)eptr->p_elem;
-        sprintf(s, "QUAD    %8s = (L=%.15g K1=%.15g ROTATE=%.15g )",
-                name, quad->length, quad->k1*quad->length, quad->tilt);
+      case T_KQUAD: {
+        /* As for MAD8 (SAD's K1 is integrated) */
+        MULTIPOLE_STRENGTHS ms;
+        double K1 = exportQuadK1(eptr, &ms), lEnd = exportQuadEndLength(eptr, &ms);
+        if (lEnd != 0) {
+          sprintf(s, "DRIFT   %8s_D = (L=%.15g )", name, lEnd);
+          print_with_continuation(fp, s, 79, ' ', "");
+          sprintf(s, "QUAD    %8s_Q = (L=%.15g K1=%.15g ROTATE=%.15g )", name, ms.fieldLength, K1 * ms.fieldLength, ms.tilt);
+          print_with_continuation(fp, s, 79, ' ', "");
+          sprintf(s, "LINE    %8s = (%s_D %s_Q %s_D )", name, name, name, name);
+        } else
+          sprintf(s, "QUAD    %8s = (L=%.15g K1=%.15g ROTATE=%.15g )",
+                  name, ms.fieldLength, K1 * ms.fieldLength, ms.tilt);
         break;
-      case T_KQUAD:
-        kquad = (KQUAD *)eptr->p_elem;
-        sprintf(s, "QUAD    %8s = (L=%.15g K1=%.15g ROTATE=%.15g )",
-                name, kquad->length, kquad->k1*kquad->length, kquad->tilt);
-        break;
+      }
       case T_SBEN:
         bend = (BEND *)eptr->p_elem;
         sprintf(s, "BEND    %8s = (L=%.15g ANGLE=%.15g K1=%.15g E1=%.15g E2=%.15g ROTATE=%.15g )",
@@ -288,12 +329,12 @@ void convert_to_sad(char *outputfile, LINE_LIST *beamline, char *header_file, ch
       case T_SEXT:
         sext = (SEXT *)eptr->p_elem;
         sprintf(s, "SEXT    %8s = (L=%.15g K2=%.15g ROTATE=%.15g )",
-                name, sext->length, sext->k2*sext->length, sext->tilt);
+                name, sext->length, exportSextK2(eptr)*sext->length, sext->tilt);
         break;
       case T_KSEXT:
         ksext = (KSEXT *)eptr->p_elem;
         sprintf(s, "SEXT    %8s = (L=%.15g K2=%.15g ROTATE=%.15g )",
-                name, ksext->length, ksext->k2*ksext->length, ksext->tilt);
+                name, ksext->length, exportSextK2(eptr)*ksext->length, ksext->tilt);
         break;
       case T_HCOR:
         hcor = (HCOR *)eptr->p_elem;
