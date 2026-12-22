@@ -135,6 +135,7 @@ void APPLE_Track(double **coord, int64_t np, double pCentral, APPLE *apple) {
     malign.dx = apple->dx;
     malign.dy = apple->dy;
     malign.dz = -apple->dz;
+    malign.startPID = malign.endPID = -1; /* all particles; 0,0 would move only particle ID 0 */
     offset_beam(coord, np, &malign, pCentral);
   }
   if (apple->tilt)

@@ -445,11 +445,7 @@ void GWigSymplecticPass(double **coord, long num_particles, double pCentral,
 
 #ifdef HAVE_GPU
   if (getElementOnGpu()) {
-    /* Until CPU fix 9 is committed (elegant-CPU-bugs-and-fixes.md), the exit offset below moves only the
-     * particle with ID 0, where the device moves every particle back; with DX, DY or DZ the CPU tracks.
-     * Remove the offset test with that fix. */
     if (!singleStep && !ZwStart && !sigmaDelta2 &&
-        !(cwiggler->dx || cwiggler->dy || cwiggler->dz) &&
         (cwiggler->sinusoidal && !cwiggler->tguGradient
            ? GWigTrackIdealSinusoidalOnGpu(&Wig, num_particles)
            : GWigTrackHarmonicsOnGpu(&Wig, num_particles))) {
@@ -589,6 +585,7 @@ void GWigSymplecticPass(double **coord, long num_particles, double pCentral,
     malign.dx = cwiggler->dx;
     malign.dy = cwiggler->dy;
     malign.dz = -cwiggler->dz;
+    malign.startPID = malign.endPID = -1; /* all particles; 0,0 would move only particle ID 0 */
     offset_beam(coord, num_particles, &malign, pCentral);
   }
   if (cwiggler->tilt)

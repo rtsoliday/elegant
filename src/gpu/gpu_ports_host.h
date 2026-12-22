@@ -165,13 +165,7 @@ static long gpuBoffaxeSupported(ELEMENT_LIST *eptr) {
 }
 
 static long gpuAppleSupported(ELEMENT_LIST *eptr) {
-  APPLE *apple = (APPLE *)eptr->p_elem;
-
-  /* Until CPU fix 9 is committed (elegant-CPU-bugs-and-fixes.md), APPLE_Track()'s exit offset moves only the
-   * particle with ID 0, where the device moves every particle back; with DX, DY or DZ the CPU tracks.  Remove
-   * the offset test with that fix. */
-  if (apple && (apple->dx || apple->dy || apple->dz))
-    return 0;
+  (void)eptr;
   return !spinCoordOffset;
 }
 
