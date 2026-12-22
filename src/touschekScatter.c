@@ -80,6 +80,58 @@ void TouschekEffect(RUN *run,
   if (!nElement)
     bombElegant("No TSCATTER element along beamline", NULL);
 
+  /* Touschek tracking follows a few scattered particles, so collective effects (anything that depends on
+   * the beam charge) are meaningless and are not allowed; switchable elements are allowed with the effect off,
+   * and CHARGE elements with zero charge.  RFMODE, TRFMODE, ZLONGIT, ZTRANSVERSE, WAKE and TRWAKE, which also have
+   * deprecated CHARGE parameters of their own, are not allowed at all. */
+  for (eptr = beamline->elem; eptr; eptr = eptr->succ) {
+    short collective = 0;
+    switch (eptr->type) {
+    case T_SCMULT:
+    case T_WAKE:
+    case T_TRWAKE:
+    case T_CWAKE:
+    case T_LRWAKE:
+    case T_RFMODE:
+    case T_FRFMODE:
+    case T_TRFMODE:
+    case T_FTRFMODE:
+    case T_ZLONGIT:
+    case T_ZTRANSVERSE:
+    case T_IMPEDANCE:
+    case T_IBSCATTER:
+    case T_IONEFFECTS:
+    case T_CORGPIPE:
+    case T_CORGPLATES:
+      collective = 1;
+      break;
+    case T_CHARGE:
+      /* a beam charge would reach any charge-dependent element */
+      collective = ((CHARGE *)eptr->p_elem)->charge != 0 || ((CHARGE *)eptr->p_elem)->chargePerParticle != 0;
+      break;
+    case T_CSRCSBEND:
+      collective = ((CSRCSBEND *)eptr->p_elem)->csr != 0;
+      break;
+    case T_CSRDRIFT:
+      collective = ((CSRDRIFT *)eptr->p_elem)->csr || ((CSRDRIFT *)eptr->p_elem)->LSCBins;
+      break;
+    case T_LSCDRIFT:
+      collective = ((LSCDRIFT *)eptr->p_elem)->lsc != 0;
+      break;
+    case T_RFCW: {
+      RFCW *rfcw = (RFCW *)eptr->p_elem;
+      collective = (rfcw->WzColumn && rfcw->includeZWake) || ((rfcw->WxColumn || rfcw->WyColumn) && rfcw->includeTrWake) ||
+                   rfcw->doLSC;
+      break;
+    }
+    default:
+      break;
+    }
+    if (collective)
+      bombElegantVA("touschek_scatter cannot be used with collective effects, but %s#%ld (%s) has them. Remove the element, or turn its collective effect off (CSR/LSC/wakes for CSRCSBEND, CSRDRIFT, LSCDRIFT and RFCW; zero charge for CHARGE).\n",
+                    eptr->name, eptr->occurence, entity_name[eptr->type]);
+  }
+
   /* process the namelist text */
   set_namelist_processing_flags(STICKY_NAMELIST_DEFAULTS);
   set_print_namelist_flags(0);
