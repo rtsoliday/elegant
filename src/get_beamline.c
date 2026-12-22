@@ -334,7 +334,10 @@ LINE_LIST *get_beamline(char *madfile, char *use_beamline, double p_central, lon
       fflush(stdout);
     }
 
-    if (getSCMULTSpecCount()) {
+    /* define the SCMULT element only if insertion is active (not for later run_setups after finishSCSpecs()) */
+    long getSCMULTInsertMode(void);
+    eptr_sc = NULL;
+    if (getSCMULTInsertMode()) {
       fill_elem(eptr, scMultName, T_SCMULT, NULL);
       eptr_sc = eptr;
       check_duplic_elem(&elem, &eptr, NULL, n_elems, NULL);
@@ -457,23 +460,68 @@ LINE_LIST *get_beamline(char *madfile, char *use_beamline, double p_central, lon
   if (getSCMULTSpecCount()) {
     long skip = 0;
     long nelem = 0;
-    eptr = lptr->elem;
+    long scMode;
+    double trailLength = 0;
+    short haveSC = 0;
+    ELEMENT_LIST *eptrLast = NULL;
+    long getSCMULTInsertMode(void);
+    scMode = getSCMULTInsertMode();
+    if (scMode && !eptr_sc)
+      bombElegant("SCMULT insertion is active but no SCMULT element was defined. This is a bug!", NULL);
+    eptr = scMode ? lptr->elem : NULL; /* nothing to insert if insertion is inactive */
     while (eptr) {
+      eptrLast = eptr;
       if (eptr->type == T_SCMULT) { /* the code allow user put scmult explicitly */
+        haveSC = 1;
+        trailLength = 0;
         eptr = eptr->succ;
         continue;
       }
+      if ((entity_description[eptr->type].flags & HAS_LENGTH) &&
+          ((DRIFT *)eptr->p_elem)->length > 0)
+        trailLength += ((DRIFT *)eptr->p_elem)->length;
       if (insertSCMULT(eptr->name, eptr->type, &skip)) {
         add_element(eptr, eptr_sc);
         eptr = eptr->succ; /* move pointer to new added element */
-        nelem++;
-      }
-      if (eptr->succ == NULL && skip != 0) { /* add space charge element to the end of line */
-        add_element(eptr, eptr_sc);
-        eptr = eptr->succ; /* this is very impotant to get off the loop */
+        eptrLast = eptr;
+        haveSC = 1;
+        trailLength = 0;
         nelem++;
       }
       eptr = eptr->succ;
+    }
+    if (scMode == 1 && eptrLast) {
+      /* all specs have skip=0: exactly one kick at the end of the line */
+      short endsWithSC = (eptrLast->type == T_SCMULT);
+      if (!endsWithSC) {
+        add_element(eptrLast, eptr_sc);
+        nelem++;
+      }
+      /* the counter is never reset when all skip=0, so zero means no element matched any spec */
+      if (skip == 0)
+        printWarning((char *)"insert_sceffects: no element matched any name/type/exclude specification.",
+                     endsWithSC ? (char *)"The beamline already ends with an SCMULT; no SCMULT was inserted."
+                                : (char *)"A single SCMULT was inserted at the end of the beamline.");
+    } else if (scMode == 2 && eptrLast && eptrLast->type != T_SCMULT) {
+      /* periodic insertion (skip>0): kick for a section with length following the last SCMULT */
+      char buffer[1024];
+      if (trailLength > 0 || !haveSC) {
+        add_element(eptrLast, eptr_sc);
+        nelem++;
+        if (!haveSC)
+          snprintf(buffer, 1024, "No SCMULT was placed in the beamline (total length %g m). An SCMULT was inserted at the end of the beamline.", trailLength);
+        else
+          snprintf(buffer, 1024, "A section of length %g m follows the last SCMULT. An SCMULT was inserted at the end of the beamline.", trailLength);
+        printWarning((char *)"insert_sceffects: SCMULT added at end of beamline.", buffer);
+      } else if (skip != 0) {
+        /* incomplete count, but only zero-length elements follow the last SCMULT */
+        printWarning((char *)"insert_sceffects: no SCMULT added at end of beamline.",
+                     (char *)"The matching-element count is incomplete at the end of the beamline, but no element with positive length follows the last SCMULT. Previous versions inserted an SCMULT here.");
+      }
+    } else if (scMode == 3 && eptrLast && eptrLast->type != T_SCMULT && skip != 0) {
+      /* some spec has negative skip: legacy end-of-line rule, unchanged */
+      add_element(eptrLast, eptr_sc);
+      nelem++;
     }
     lptr->n_elems += nelem;
   }
@@ -2362,7 +2410,8 @@ void finishSCSpecs() {
 }
 
 void clearSCSpecs() {
-  while (No_scSpec--) {
+  while (No_scSpec) {
+    No_scSpec--;
     if (scSpec[No_scSpec].name)
       free(scSpec[No_scSpec].name);
     if (scSpec[No_scSpec].type)
@@ -2400,4 +2449,18 @@ long insertSCMULT(char *name, long type, long *occurrence) {
     printf("Inserting SCMULT after %s\n", name);
   *occurrence = 0;
   return (1);
+}
+
+long getSCMULTInsertMode(void) {
+  /* 0: inactive; 1: all skip==0; 2: all skip>=0, some >0; 3: some skip<0 (legacy end rule) */
+  long i, mode = 1;
+  if (scSpecActive || !No_scSpec)
+    return 0;
+  for (i = 0; i < No_scSpec; i++) {
+    if (scSpec[i].skip < 0)
+      return 3;
+    if (scSpec[i].skip > 0)
+      mode = 2;
+  }
+  return mode;
 }
