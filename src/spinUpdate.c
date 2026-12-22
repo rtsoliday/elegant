@@ -34,6 +34,13 @@
  *      in units of rad/m, using the common convention for a planar bend with
  *      local y vertical. Depending on your sign convention for h and By, you
  *      may need to flip the sign of this term. See note below.
+ *   5. Charge-sign convention: callers pass the electron-sign charge
+ *      -particleCharge*particleRelSign and the electron-equivalent field.
+ *      Element strengths (ANGLE, K1, KS, KICK, ...) are geometric, i.e., they
+ *      pertain to the tracked particle, so the field derived from them with the
+ *      rigidity -P*particleMass*c_mks/particleCharge*particleRelSign needs no
+ *      further sign.  A physical field (e.g., SOLE's B in Tesla) must be
+ *      multiplied by particleRelSign.
  *
  * Sign-check:
  *   For an ideal planar reference electron in vertical field By and initial
@@ -191,8 +198,11 @@ void updateSpinForSolenoid(double **coord, int64_t np, double Po, SOLE *sole)
 {
   double Bz;
   int64_t i;
+  /* updateSpinQuaternionLocalFS() is given the electron-sign charge -particleCharge*particleRelSign, so the
+   * field must be the electron-equivalent one.  B is the physical field, so multiply by particleRelSign
+   * (formerly omitted, which reversed the precession for positively-charged particles) */
   if (sole->B)
-    Bz = sole->B;
+    Bz = sole->B * particleRelSign;
   else
     Bz = -sole->ks*Po*particleMass*c_mks/particleCharge*particleRelSign;
   if (Bz==0)
