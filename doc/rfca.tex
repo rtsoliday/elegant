@@ -1,13 +1,18 @@
 The phase convention is as follows, assuming a positive rf voltage:
 \verb|PHASE=90| is the crest for acceleration.  \verb|PHASE=180| is the stable
 phase for a storage ring above transition without energy losses.
+The phase used in tracking and in the matrix is \verb|PHASE| plus \verb|DELTA_PHASE|, an additive offset
+that is applied after the fiducial phase is set, e.g., to inject phase errors or as a feedback
+correction channel. In what follows, \verb|PHASE| means this sum.
 
 {\bf Body focus models}: By default, no body focusing (i.e., focusing along the
 cavity) is included. Two options are included:
 \begin{itemize}
 \item[SRS] --- Simplified Rosenzweig-Serafini, based on Rosenzweig and Serafini, Phys. Rev. E 49 (2),
 1599.  As suggested by N. Towne (NSLS), I simplified this to assume a pure pi-mode
-standing wave. To use this, one must also set \verb|STANDING_WAVE=1|.
+standing wave, so it requires \verb|STANDING_WAVE=1|; if that is not set, {\tt elegant} sets it and
+issues a warning. SRS always uses its own matrix-based tracking, whatever the value of
+\verb|N_KICKS|, and its end lenses, if any, use the average energy gain.
 \item[TW1] --- Traveling Wave 1, which includes the radial electric and azimuthal
 magnetic field components for a pure traveling wave given by 
 \begin{equation}
@@ -23,19 +28,241 @@ number of turns are being tracked, rounding error may affect the
 simulation, introducing spurious phase jumps.  By setting
 \verb|CHANGE_T=1|, you can force {\tt elegant} to modify the time
 coordinates of the particles to subtract off $N T_{rf}$, where
-$T_{tf}$ is the rf period and $N = \lfloor t/T_{tf}+0.5\rfloor$.  If
+$T_{rf}$ is the rf period and $N = \lfloor t/T_{rf}+0.5\rfloor$.  If
 you are tracking a ring with rf at some harmonic $h$ of the revolution
 frequency, this will result in the time coordinates being relative to
-the ideal revolution period, $T_{rf}*h$.  If you have multiple rf
+the ideal revolution period, $h T_{rf}$.  If you have multiple rf
 cavities in a ring, you need only use this feature on one of them.
+As of version 2026.4, if more than one \verb|RFCA| or \verb|RFCW| element has \verb|CHANGE_T|$\neq 0$,
+only the first in the beamline is used; \verb|CHANGE_T| is ignored on the others (with a warning), which
+are then treated like any other cavity without \verb|CHANGE_T| and receive the phase adjustment described below.
+A cavity with \verb|FREQ=0|, or one skipped in tracking because of \verb|&ignore_elements|, is passed over in
+choosing it. The choice is made at the start of each tracking run and holds for the whole run: no other cavity
+removes time, even if its \verb|FREQ| becomes nonzero during tracking (e.g., through \verb|modulate_elements|).
+A \verb|&fast_orbit_feedback| run, which tracks one beam over many steps, counts as a single tracking run, so
+the cavity chosen on its first step is kept for all of them. Any test-particle tracking done during the run
+neither removes time nor changes the choice. A cavity with \verb|VOLT=0| still removes time, so it can serve as a pure timing cavity, and time
+removal continues if its voltage is ramped or modulated to zero.
+The \verb|FREQ| of the \verb|CHANGE_T| cavity may change during tracking (e.g., through \verb|modulate_elements|,
+\verb|ramp_elements|, or \verb|&fast_orbit_feedback|). Each removal is a whole number of periods at the frequency in
+effect at the time, and the cavity adjusts its own phase for time removed earlier at other frequencies, so the
+results are the same as with \verb|CHANGE_T=0|.
+The same holds for any cavity that sets its phase reference after \verb|CHANGE_T| has already removed time (e.g.,
+because its voltage was initially zero) and is later retuned, or that takes its phase from a shared
+\verb|PHASE_REFERENCE| set by a cavity of another frequency: the phase adjustment includes the time removed before
+the reference was set, at the difference between the present frequency and the one that defines the reference.
 Also, you can use \verb|CHANGE_T=1| if you simply prefer to have the
 offset time coordinates in output files and analysis. 
 
 As of version 2026.4, if there are rf cavities that are not harmonically-related
 to the cavity with \verb|CHANGE_T=1|, there will be phase adjustments made to
-correct for the time offsets. The time offsets are accumulated in extended-precision
-registers, then used to compute the phase adjustments modulo $2\pi$, which reduces
-phase jumps due to insufficient precision.
+correct for the time offsets. The time offsets are accumulated with compensated
+(double-double, about 106-bit) arithmetic, then reduced modulo each cavity's rf period before
+the phase adjustment is computed, using double-double or, if the platform's long double is more
+precise, long double arithmetic. The result is accurate to about $10^{-16}$ radians however long
+the run, on all platforms. This applies to \verb|RFCA| and \verb|RFCW| elements
+that do not themselves have \verb|CHANGE_T=1|, to \verb|MODRF| (whose amplitude modulation and start and
+end times also use the true time), and to \verb|RAMPRF| at fixed frequency. The adjustment assumes
+a constant rf frequency, so it is only approximate for \verb|MODRF| with phase modulation (\verb|PMMAG|$\neq 0$),
+where it is made at the nominal frequency, and is not made for \verb|RAMPRF| with \verb|PHASE_WAVEFORM| and
+\verb|FREQ_WAVEFORM|; a warning is given if these are used with \verb|CHANGE_T=1|.
 In addition, elements with longer-term, non-resonant time dependence (e.g., \verb|BUMPER|
 or a damped \verb|RFMODE|) will behave properly as they'll be provided with the accumulated
 time offset.
+
+{\bf Linear matrix for a cavity with linear energy gain}: This section derives a $6\times 6$ linear
+transport matrix for a cavity of length $L$ in which the energy gain is linear in distance along the
+cavity. The transverse response and the time of flight are derived from the same momentum profile,
+so they are mutually consistent. Body focusing (SRS, TW1) is not included. End focusing
+(\verb|END1_FOCUS|, \verb|END2_FOCUS|) can be added as thin lenses at the ends.
+
+{\em Assumptions and notation.} Momenta are in units of $mc$, so that $p=\beta\gamma$ and
+$\gamma=\sqrt{1+p^2}$. The peak energy gain is $\Delta\gamma_m = qV/(mc^2)$, where $V$ is \verb|VOLT|,
+and the reference particle, which arrives at phase $\phi_0$ (\verb|PHASE|), gains
+$\Delta\gamma=\Delta\gamma_m\sin\phi_0$. Subscripts $i$ and $f$ denote the cavity entrance and exit;
+unless noted otherwise, $p$, $\gamma$, and $\beta$ refer to the reference particle. Also,
+$\omega=2\pi f$, where $f$ is \verb|FREQ|, and $k=\omega/c$.
+\begin{enumerate}
+\item The reference particle's energy increases linearly, $\gamma(s)=\gamma_i+\Delta\gamma\, s/L$.
+\item A particle that arrives with delay $\tau$ relative to the reference experiences a uniform rate of
+  energy gain $g=(\Delta\gamma_m/L)\sin(\phi_0+\omega\tau)$. The phase is evaluated once, from the arrival
+  time at the entrance, and held for the whole transit (``frozen phase''). The model that {\tt elegant}
+  implements adds a phase slip; see below.
+\item There are no transverse fields in the body, and the motion is paraxial.
+\end{enumerate}
+The coordinates are $(x, x', y, y', s, \delta)$, where $s=\beta c t$ is the equivalent distance (see
+Section \ref{sec:longitCoord}). The matrix acts on deviations from the reference particle. We measure $s$
+and $t$ from the reference particle at the cavity entrance, define $\zeta = s - s_{\rm ref}$, and note
+that to first order $c\tau_i = \zeta_i/\beta_i$. The relative momentum deviation $\delta_i$ is measured
+relative to $p_i$, and $\delta_f$ relative to $p_f$.
+
+{\em Transverse motion.} Because $p_x$ is conserved and $x' = p_x/p_z$, which to first order is $p_x/p$, the slope varies as
+$x'(s) = x'_i\, p_i/p(s)$. Integrating with $ds = L\,d\gamma/\Delta\gamma$ gives
+\begin{align}
+R_{11} &= 1, & R_{12} &= p_i\int_0^L \frac{ds}{p(s)} = \frac{p_i L}{\Delta\gamma}
+  \ln\frac{\gamma_f+p_f}{\gamma_i+p_i}, \\
+R_{21} &= 0, & R_{22} &= \frac{p_i}{p_f},
+\end{align}
+and the same for $y$. As $\Delta\gamma\rightarrow 0$, $R_{12}\rightarrow L$.
+
+{\em Energy.} Each particle exits with $\gamma_f=\gamma_i+gL$. Linearizing, with $d\gamma_i = p_i\beta_i\delta_i$,
+$L\,dg = D\zeta_i$, and $\delta_f = d\gamma_f/(p_f\beta_f)$, where
+\begin{equation}
+D \equiv \frac{k\,\Delta\gamma_m\cos\phi_0}{\beta_i},
+\end{equation}
+gives
+\begin{equation}
+R_{65} = \frac{D}{p_f\beta_f}, \qquad R_{66} = \frac{p_i\beta_i}{p_f\beta_f}.
+\end{equation}
+
+{\em Time of flight.} For a particle with constant $g$,
+\begin{equation}
+cT = \int_0^L\frac{ds}{\beta} = \frac{1}{g}\int_{\gamma_i}^{\gamma_f}\frac{\gamma\,d\gamma}{p}
+   = \frac{p_f-p_i}{g} = L\,\frac{\gamma_i+\gamma_f}{p_i+p_f},
+\end{equation}
+where the last form has no singularity at $g=0$. For the reference particle, $cT = L/\bar\beta$ with
+$\bar\beta = (p_i+p_f)/(\gamma_i+\gamma_f)$, which lies between $\beta_i$ and $\beta_f$. Because
+$cT=\int\gamma\,ds/p$ and $R_{12}=p_i\int ds/p$ use the same momentum profile, monotonic acceleration
+gives $(\gamma_i/p_i)R_{12} \le cT \le (\gamma_f/p_i)R_{12}$: the time of flight is bounded by the
+transverse response.
+
+{\em Longitudinal coordinate.} At the exit, $s_f=\beta_f c t_f$ with $t_f = \tau_i + T$, so to first
+order $\zeta_f = \beta_f c(\tau_i + dT) + cT\,d\beta_f$, where $d\beta_f = d\gamma_f/(\beta_f\gamma_f^3)$
+and
+\begin{equation}
+c\,dT = \frac{L p_i}{\Delta\gamma}\left(\frac{\beta_i}{\beta_f}-1\right)\delta_i
+  + \frac{L D}{\Delta\gamma}\left(\frac{1}{\beta_f}-\frac{1}{\bar\beta}\right)\zeta_i.
+\end{equation}
+Collecting terms,
+\begin{align}
+R_{55} &= \frac{\beta_f}{\beta_i} + \frac{L D}{\Delta\gamma}\left(1-\frac{\beta_f}{\bar\beta}\right)
+  + \frac{L D}{\bar\beta\beta_f\gamma_f^3}, \\
+R_{56} &= \frac{L p_i}{\Delta\gamma}\left(\beta_i-\beta_f\right)
+  + \frac{L p_i\beta_i}{\bar\beta\beta_f\gamma_f^3},
+\end{align}
+and the reference particle's equivalent distance increases by $C_5 = L\beta_f/\bar\beta$. As
+$\Delta\gamma\rightarrow 0$, $R_{56}\rightarrow 0$ and $R_{55}\rightarrow 1 + LD/(2\beta_i^2\gamma_i^3)$.
+With no voltage, the longitudinal block is the identity, matching a drift, which has $R_{56}=0$ in the
+equivalent-distance coordinate. In the relativistic limit, $R_{55}\rightarrow 1$, $R_{56}\rightarrow 0$,
+$R_{65}\rightarrow k\Delta\gamma_m\cos\phi_0/p_f$, $R_{66}\rightarrow p_i/p_f$, and
+$R_{12}\rightarrow (p_iL/\Delta\gamma)\ln(p_f/p_i)$.
+
+{\em Complete matrix.} There is no coupling between the transverse and longitudinal planes, so
+\begin{equation}
+R = \begin{pmatrix}
+1 & R_{12} & 0 & 0 & 0 & 0 \\
+0 & R_{22} & 0 & 0 & 0 & 0 \\
+0 & 0 & 1 & R_{12} & 0 & 0 \\
+0 & 0 & 0 & R_{22} & 0 & 0 \\
+0 & 0 & 0 & 0 & R_{55} & R_{56} \\
+0 & 0 & 0 & 0 & R_{65} & R_{66}
+\end{pmatrix}.
+\end{equation}
+
+{\em Area preservation.} The transverse determinant, $R_{22}=p_i/p_f$, is the adiabatic damping required
+by Liouville's theorem. Liouville's theorem applied to the canonical pair $(t,\gamma)$ requires the same
+longitudinal determinant, because $d\zeta\,d\delta = c\,dt\,d\gamma/p$. The frozen-phase matrix instead has
+\begin{equation}
+R_{55}R_{66}-R_{56}R_{65} = \frac{p_i}{p_f}\left[1 + kL\cot\phi_0\left(\frac{1}{\beta_i}-\frac{1}{\bar\beta}\right)\right].
+\end{equation}
+The extra term comes from the phase slip, $\omega(L/(\beta_i c)-T)$, that the frozen-phase assumption
+neglects. It vanishes in the relativistic limit, but can be large at low energy. For example, with
+$p_i=0.3$, $\Delta\gamma_m=0.15$, $\phi_0=120^\circ$, $L=0.1$~m, and $f=1.3$~GHz, the determinant is
+negative. Evaluating the phase at $\tau_i+\mu\, d\gamma_i$, with
+$\mu = L(1/\bar\beta-1/\beta_i)/(c\,\Delta\gamma)$, restores the Liouville value. This leaves $R_{55}$ and
+$R_{65}$ unchanged and, with $E\equiv (L D p_i\beta_i^2/\Delta\gamma)(1/\bar\beta-1/\beta_i)$, adds
+\begin{equation}
+\Delta R_{66} = \frac{E}{p_f\beta_f}, \qquad
+\Delta R_{56} = E\left[\frac{L}{\Delta\gamma}\left(1-\frac{\beta_f}{\bar\beta}\right)
+  + \frac{L}{\bar\beta\beta_f\gamma_f^3}\right].
+\end{equation}
+
+{\em Implementation in {\tt elegant}.} As of version 2026.5, the cavity matrix (used, e.g., for Twiss
+parameters, to second order) and matrix-method tracking (\verb|N_KICKS=0|) both use the following
+extension of the model above, provided no body-focus model is selected. (The SRS model retains its own
+matrix and tracking; TW1 obtains its matrix from kick tracking.)
+\begin{enumerate}
+\item Each particle's phase $\phi_i$ at the entrance is set by its arrival time there. By default
+  (\verb|PHASE_AT_CENTER=1|), \verb|PHASE| is the reference particle's phase at the cavity center,
+  $\phi_{i,0}+\kappa_0L/2$, where $\kappa_0$ is its slip rate (see next item), and the fiducial time
+  (\verb|T_REFERENCE|) refers to the center, as in versions before 2026.5. With
+  \verb|PHASE_AT_CENTER=0|, \verb|PHASE| is the reference particle's phase at the entrance, $\phi_{i,0}$,
+  and the fiducial time refers to the entrance. The choice only relabels the reference phase, but it
+  matters at low energy and for standing-wave cavities, where $\kappa_0L/2$ is not small.
+\item The phase slips linearly through the cavity at the rate
+  \begin{equation}
+    \kappa = k\left(\frac{cT}{L} - \frac{1}{\beta_w}\right),
+  \end{equation}
+  where $cT$ is the particle's own time of flight, so that the slip is set by its average speed, and
+  $\beta_w c$ is the phase velocity of the wave. The default traveling wave has $\beta_w=1$. With
+  \verb|STANDING_WAVE=1|, the field is uniform along the cavity and oscillates in time,
+  $1/\beta_w=0$.
+\item The field is averaged over the slip, so the particle gains
+  \begin{equation}
+    \Delta\gamma = \Delta\gamma_m\,{\rm sinc}\left(\frac{\kappa L}{2}\right)\sin\left(\phi_i+\frac{\kappa L}{2}\right),
+  \end{equation}
+  distributed linearly in $s$. Because $cT$ depends on $\Delta\gamma$, $\kappa$ is found by solving this
+  implicit equation for each particle. The sine's argument is the phase at the cavity center, so with
+  \verb|PHASE_AT_CENTER=1| the reference particle gains $\Delta\gamma_m\,{\rm sinc}(\kappa_0L/2)\sin\phi_0$,
+  where $\phi_0$ is \verb|PHASE|. For a standing wave the sinc factor is the transit-time factor:
+  a $\beta\approx1$ particle crossing a half-wavelength cell gains $(2/\pi)\Delta\gamma_m\sin(\phi_i+\pi/2)$.
+\item With the energy linear in $s$ and $p_x$, $p_y$ constant, the transverse motion ($x'=p_x/p_z$) and
+  the time of flight are integrated exactly:
+  \begin{align}
+    x_f &= x_i + \frac{p_x L}{\Delta\gamma}\ln\frac{\gamma_f+p_{z,f}}{\gamma_i+p_{z,i}}, &
+    x'_f &= \frac{p_x}{p_{z,f}}, \\
+    cT &= L\,\frac{\gamma_i+\gamma_f}{p_{z,i}+p_{z,f}}, &
+    s_f &= \beta_f\left(\frac{s_i}{\beta_i} + cT\right),
+  \end{align}
+  and similarly for $y$.
+\item With \verb|END1_FOCUS| and \verb|END2_FOCUS|, thin lenses act at the entrance and exit, with
+  inverse focal lengths $\Delta\gamma_m\sin\phi_i/(2\gamma_iL)$ and
+  $-\Delta\gamma_m\sin(\phi_i+\kappa L)/(2\gamma_fL)$. Each uses the accelerating gradient at the
+  particle's phase at that end, which is the limit of kick tracking, whose lenses use the first and last
+  kicks. (Before version 2026.5, both lenses used the average gain $\Delta\gamma$, which differs when
+  the particle slips appreciably, e.g., at low energy. The SRS model's lenses and, in tracking, the
+  lenses with \verb|LINEARIZE=1| still do; see below.) The entrance lens acts before the body, so the
+  slip rate and time of flight include the transverse momentum it imparts. Because each particle's
+  lens strength depends on its own phase and energy, the lenses contribute second-order terms
+  ($T_{21k}$, $T_{43k}$ with $k=5,6$, in the coordinates at that end), which the matrix includes.
+\end{enumerate}
+The matrix is the second-order Taylor expansion of this map, so matrix-method tracking agrees with the
+matrix to that order. For relativistic traveling-wave beams $\kappa\approx 0$, and the map reduces to the
+frozen-phase derivation above. The phase slip doesn't restore area preservation: for a 1.3-GHz,
+20-MV/m traveling-wave cavity at $70^\circ$, $R_{55}R_{66}-R_{56}R_{65}$ exceeds $p_i/p_f$ by 0.3\% at
+10~MeV/c and 11\% at 2~MeV/c.
+
+With \verb|LINEARIZE=1|, tracking makes each particle's energy gain linear in its arrival
+time about the bunch's average arrival time, $\bar t$:
+$\Delta\gamma = \Delta\gamma_m[\sin(\omega\bar t+\phi_0) + \omega(t-\bar t)\cos(\omega\bar t+\phi_0)]$, with
+no phase slip. Both end lenses then use this gain, $\Delta\gamma/(2\gamma_iL)$ and
+$-\Delta\gamma/(2\gamma_fL)$, rather than the local gradient. With \verb|LOCK_PHASE=1|, arrival times are
+measured from the bunch's average, so the bunch centroid always sees \verb|PHASE|. Both options require
+\verb|N_KICKS|$\leq 1$. The matrix ignores both options: it always uses the slipping model above, about
+the reference particle. With \verb|LINEARIZE=1|, matrix-method tracking therefore differs from the
+matrix wherever the slip matters (the sinc factor in the energy gain and the lens strengths), i.e., at
+low energy or for standing-wave cavities. At high energy, for a beam centered on the reference
+particle, the two agree to first order.
+\verb|PHASE_AT_CENTER| has no effect on the SRS model, which refers \verb|PHASE| to the center.
+With \verb|STANDING_WAVE=1|, \verb|PHASE_AT_CENTER=1| gives a warning, because the center and entrance
+phases differ by about $90^\circ$ for a half-wavelength cell.
+
+Kick tracking (\verb|N_KICKS|$=N>0$) gives kick $j$, at $s_j=(j+\frac{1}{2})L/N$, the phase
+$\omega(t_j - s_j/(\beta_w c))$ plus a constant. As of version 2026.5, it uses the same phase convention
+as the matrix method: with \verb|PHASE_AT_CENTER=1|, the fiducial time refers to the center and the
+constant is chosen so that the reference particle sees the phase \verb|PHASE| when it reaches the center.
+Its arrival time there is found by tracking it through the upstream kicks. With
+\verb|PHASE_AT_CENTER=0|, the reference particle sees \verb|PHASE| at the entrance. (Earlier versions
+referred \verb|PHASE| and the fiducial time to the first kick, at $s=L/(2N)$, so that results converged
+only as $1/N$. They now converge as $1/N^2$.) Backtracking keeps its own convention.
+
+Kick tracking lets the energy profile follow the field and so is more accurate at low energy. The
+matrix method converges to it at high energy. For the cavity above, without end lenses and with
+\verb|PHASE_AT_CENTER=1|, the
+energy gains agree to about $10^{-9}$ at 1~GeV/c, $10^{-6}$ at 100~MeV/c, $3\times10^{-4}$ at
+10~MeV/c, and $2\times10^{-3}$ at 2~MeV/c. The linear matrices agree to about $10^{-8}$ at 1~GeV/c,
+$10^{-5}$ at 100~MeV/c, and 0.3\% at 10~MeV/c, while at 2~MeV/c $R_{65}$ differs by about 1\% and
+$R_{66}$ by about 16\%. For a half-wavelength standing-wave cell at 10~MeV/c the energy gains agree to
+$5\times10^{-5}$. With end lenses, for a 10-MeV beam in a cavity where the reference particle slips by
+about $13^\circ$, matrix-method and 400-kick tracking give vertical beam sizes, divergences, and
+emittances that agree to about 1\% at the end of the line, and to within 9\% everywhere along it.
