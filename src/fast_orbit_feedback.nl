@@ -10,7 +10,7 @@
  * the new setpoint through a per-actuator z-transform step response.
  * run_control->n_passes is NO LONGER used by FOFB: the fast update cadence is
  * passes_between_updates (required), and the slow RF-frequency loop updates
- * every rf_update_multiplier fast iterations.  The number of FOFB iterations is
+ * every frequency_update_multiplier fast iterations.  The number of FOFB iterations is
  * run_control->n_steps.
  *
  * The forward steering response matrix is built analytically by default (or by
@@ -50,12 +50,12 @@
     double steering_Kp = 0;
     double steering_Ki = 1;
     double steering_Kd = 0;
-    double rf_Kp = 0;
-    double rf_Ki = 0;
-    double rf_Kd = 0;
+    double frequency_Kp = 0;
+    double frequency_Ki = 0;
+    double frequency_Kd = 0;
     double corrector_limit = 0;
-    double rf_frequency_limit = 0;
-    double rf_response_scale = 0;
+    double frequency_limit = 0;
+    double frequency_response_scale = 0;
     long anti_windup = 1;
     long reset_filters_each_step = 0;
     double bpm_noise = 0;
@@ -67,15 +67,19 @@
     double rf_phase_Ki = 0;
     double rf_phase_Kd = 0;
     double rf_phase_limit = 0;
+    long clamp_filter_at_limit = 0;        /* 1: clamp actuator-filter output at the actuator limit */
+    double corrector_resolution = 0;        /* rad; fallback for correctors with no steering_element resolution */
+    double frequency_resolution = 0;        /* Hz */
+    double rf_phase_resolution = 0;         /* deg */
     double rf_phase_response_scale = 0;
     long passes_between_updates = 0;
-    long rf_update_multiplier = 1;
+    long frequency_update_multiplier = 1;
     long subtract_dispersion = 0;
     STRING bpm_filter_file = NULL;
     STRING steering_filter_file = NULL;
     STRING rf_phase_filter_file = NULL;
-    STRING rf_frequency_filter_file = NULL;
-    STRING rf_bpm_filter_file = NULL;
+    STRING frequency_filter_file = NULL;
+    STRING frequency_bpm_filter_file = NULL;
     STRING output = NULL;
     long flush_interval = 100;
     long center_on_orbit = 0;
