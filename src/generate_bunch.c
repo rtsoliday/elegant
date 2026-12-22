@@ -1364,9 +1364,24 @@ double langevinFunction(double x)
     return -1;
 }
 
+/* Rotation vector (rx, ry, 0) that takes the z axis to the unit vector e.  Formerly computed inline as
+ * angle*(-e[1], e[0])/sqrt(e[0]^2+e[1]^2), which is 0/0 for e along +z or -z and gave NaN spins. */
+static void polarizationAxisRotation(double *e, double *rx, double *ry) {
+  double angle, st;
+  angle = acos(e[2] > 1 ? 1 : (e[2] < -1 ? -1 : e[2]));
+  if ((st = sqrt(sqr(e[0]) + sqr(e[1]))) > 0) {
+    *rx = -e[1] / st * angle;
+    *ry = e[0] / st * angle;
+  } else {
+    /* e is +z (angle=0, no rotation) or -z (angle=pi; any transverse axis will do) */
+    *rx = angle;
+    *ry = 0;
+  }
+}
+
 void polarizeBeam(double **part, int64_t np, POLAR *polar) {
   char *polarizationModeOption[4] = {"twostate", "narrowcone", "widecone", "vonmises-fisher"};
-  double phi, cos_theta, sin_theta, rx, ry, theta, theta1, angle;
+  double phi, cos_theta, sin_theta, rx, ry, theta, theta1;
   double kappa, exp_kappa, u;
   if (spinCoordOffset>0) {
     int64_t ip, i;
@@ -1411,7 +1426,7 @@ void polarizeBeam(double **part, int64_t np, POLAR *polar) {
 #endif      
       int64_t nUp = (int64_t)(npTotal * (p + 1.0) / 2.0 + 0.5);  /* round-half-up */
       if (nUp < 0) nUp = 0;
-      if (nUp > npTotal) nUp = np;
+      if (nUp > npTotal) nUp = npTotal;
       char *pUpArr = calloc(npTotal, sizeof(*pUpArr));
 #if USE_MPI
       if (myid==0) {
@@ -1448,9 +1463,7 @@ void polarizeBeam(double **part, int64_t np, POLAR *polar) {
       cos_theta = p;
       sin_theta = sin(acos(p));
       /* set up rotation to defined axis */
-      angle = acos(e[2]);
-      rx = -e[1]/sqrt(sqr(e[0])+sqr(e[1]))*angle;
-      ry = e[0]/sqrt(sqr(e[0])+sqr(e[1]))*angle;
+      polarizationAxisRotation(e, &rx, &ry);
       for (ip=0; ip<np; ip++) {
         coord = part[ip];
 	phi = PIx2*random_4(1);
@@ -1469,9 +1482,7 @@ void polarizeBeam(double **part, int64_t np, POLAR *polar) {
       else
 	theta1 = zeroNewton(sincFunction, p, PI/4, PI/40, 10, 1e-6);
       /* set up rotation to defined axis */
-      angle = acos(e[2]);
-      rx = -e[1]/sqrt(sqr(e[0])+sqr(e[1]))*angle;
-      ry = e[0]/sqrt(sqr(e[0])+sqr(e[1]))*angle;
+      polarizationAxisRotation(e, &rx, &ry);
       for (ip=0; ip<np; ip++) {
 	theta = random_4(1)*theta1;
         cos_theta = cos(theta);
@@ -1488,9 +1499,7 @@ void polarizeBeam(double **part, int64_t np, POLAR *polar) {
       /* von Mises-Fisher */
       kappa = zeroIntHalve(langevinFunction, p, 1e-6, 100, 1, 1e-6);
       /* set up rotation to defined axis */
-      angle = acos(e[2]);
-      rx = -e[1]/sqrt(sqr(e[0])+sqr(e[1]))*angle;
-      ry = e[0]/sqrt(sqr(e[0])+sqr(e[1]))*angle;
+      polarizationAxisRotation(e, &rx, &ry);
       for (ip=0; ip<np; ip++) {
 	coord = part[ip];
         if (kappa < 1e-10)
