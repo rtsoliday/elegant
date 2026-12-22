@@ -2,6 +2,7 @@
 #include "gpu_accurate_trig.h"
 #include "gpu_faddeeva.h"
 #include "../manual.h"
+#include "../rfcaLinearGain.h"
 
 #include <cuda_runtime_api.h>
 #include <cufft.h>
@@ -3499,8 +3500,9 @@ __device__ __forceinline__ int gpuCcbendSwitchPlane(
   ds = *x * tanAngle / denominator;
   *x = (*x + *xp * ds) / cosAngle;
   *y = *y + *yp * ds;
-  *s += ds;
+  /* ds is the axial distance to the new plane; the path along the straight flight is ds*norm */
   norm = sqrt(1 + *xp * *xp + *yp * *yp);
+  *s += ds * norm;
   qx0 = *xp * (1 + dp) / norm;
   qy0 = *yp * (1 + dp) / norm;
   qz0 = (1 + dp) / norm;
@@ -4064,8 +4066,9 @@ __device__ __forceinline__ int gpuLgbendSwitchPlane(
   ds = *x * tanAngle / denominator;
   *x = (*x + *xp * ds) / cosAngle;
   *y = *y + *yp * ds;
-  *path += ds;
+  /* ds is the axial distance to the new plane; the path along the straight flight is ds*norm */
   norm = sqrt(1 + *xp * *xp + *yp * *yp);
+  *path += ds * norm;
   qx0 = *xp * (1 + dp) / norm;
   qy0 = *yp * (1 + dp) / norm;
   qz0 = (1 + dp) / norm;
@@ -7038,17 +7041,20 @@ __global__ void gpuLorentzKernel(double *coord, long nParticles, int stride,
     atomicAdd(failedCount, 1ULL);
 }
 
+/* RFCA/RFCW matrix method (N_KICKS<=0, no body-focus model): simple_rfca.c's linear-energy-gain
+ * model, through the same rfcaLgTrackParticle() (rfcaLinearGain.h) the CPU uses.  PHASE is the phase
+ * at the entrance (phase includes the fiducial phase for an entrance-time fiducial).  The reference
+ * kicks/R12 of the old center-phase model are no longer used; with output in CPU order the host
+ * tracks these cavities on the CPU instead. */
 __global__ void gpuRfcwRfOnlyMatrixKernel(double *coord, long nParticles, int stride,
                                           double pCentral, double length,
                                           double volt, double omega,
                                           double phase, int end1Focus,
-                                          int end2Focus, double dx, double dy,
-                                          double cMks, long *lostCount,
-                                          const double *referenceKick,
-                                          const double *referenceR12) {
+                                          int end2Focus, int standingWave,
+                                          double dx, double dy,
+                                          double cMks, long *lostCount) {
   long ip = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  double *part, p, gamma, beta0, ds1, t, dgamma, gamma1;
-  double dP, R12, R22, x, xp, y, yp, inverseF;
+  double *part, p, beta0, t, dgamma, gamma;
 
   if (ip >= nParticles)
     return;
@@ -7062,50 +7068,11 @@ __global__ void gpuRfcwRfOnlyMatrixKernel(double *coord, long nParticles, int st
 
   part[0] -= dx;
   part[2] -= dy;
-
   p = pCentral * (1 + part[5]);
-  gamma = sqrt(p * p + 1);
-  beta0 = p / gamma;
-  ds1 = length / 2 * sqrt(1 + part[1] * part[1] + part[3] * part[3]);
-  t = (part[4] + ds1) / (cMks * beta0);
-  dgamma = referenceKick ? referenceKick[ip] : volt * sin(omega * t + phase);
-
-  if (end1Focus && length) {
-    inverseF = dgamma / (2 * gamma * length);
-    part[1] -= part[0] * inverseF;
-    part[3] -= part[2] * inverseF;
-  }
-
-  gamma1 = gamma + dgamma;
-  dP = sqrt(gamma1 * gamma1 - 1) - p;
-  R22 = 1 / (1 + dP / p);
-  if (referenceR12)
-    R12 = referenceR12[ip];
-  else if (fabs(dP / p) > 1e-14)
-    R12 = length * (p / dP * log(1 + dP / p));
-  else
-    R12 = length;
-
-  part[4] += ds1;
-  x = part[0];
-  xp = part[1];
-  part[0] = x + xp * R12;
-  part[1] = xp * R22;
-  y = part[2];
-  yp = part[3];
-  part[2] = y + yp * R12;
-  part[3] = yp * R22;
-  part[4] += length / 2 * sqrt(1 + part[1] * part[1] + part[3] * part[3]);
-  part[5] = (p + dP - pCentral) / pCentral;
-
-  if (gamma1 <= 1)
-    part[5] = -1;
-  if (end2Focus && length) {
-    inverseF = -dgamma / (2 * gamma1 * length);
-    part[1] -= part[0] * inverseF;
-    part[3] -= part[2] * inverseF;
-  }
-  part[4] = (p + dP) / gamma1 * part[4] / beta0;
+  beta0 = p / sqrt(p * p + 1);
+  t = part[4] / (cMks * beta0);
+  rfcaLgTrackParticle(part, pCentral, length, volt, omega * t + phase, 0, 0.0, omega / cMks,
+                      standingWave ? 0.0 : 1.0, end1Focus, end2Focus, &dgamma, &gamma);
   part[0] += dx;
   part[2] += dy;
   if (lostCount) {
@@ -9259,17 +9226,16 @@ __global__ void gpuScmultNonlinearKickKernel(double *coord, long nParticles,
   }
 
   if (data.roundBeam) {
-    double r = sqrt(x * x + y * y);
-    double dp = 0, theta = 0;
+    double normalizedX = x / data.roundSigma;
+    double normalizedY = y / data.roundSigma;
+    double t = 0.5 * (normalizedX * normalizedX + normalizedY * normalizedY);
+    double shape = t == 0 ? 1 : -expm1(-t) / t;
 
-    if (r > 0) {
-      double normalizedR = r / data.roundSigma;
-      dp = (1 - exp(-0.5 * normalizedR * normalizedR)) / r;
-      theta = atan2(y, x);
-    }
-    k0 *= sqrt(2.0 / pi);
-    part[1] += dp * cos(theta) * k0;
-    part[3] += dp * sin(theta) * k0;
+    k0 *= sqrt(2.0 / pi) * shape;
+    if (data.horizontal)
+      part[1] += k0 * data.kxScale * x;
+    if (data.vertical)
+      part[3] += k0 * data.kyScale * y;
     return;
   }
 
@@ -9309,8 +9275,10 @@ __global__ void gpuScmultNonlinearKickKernel(double *coord, long nParticles,
       kickX = kx * wImag;
       kickY = ky * wReal * (y > 0 ? 1 : -1);
     }
-    part[1] += kickX;
-    part[3] += kickY;
+    if (data.horizontal)
+      part[1] += kickX;
+    if (data.vertical)
+      part[3] += kickY;
   }
 }
 
@@ -18359,24 +18327,23 @@ __device__ void gpuLsrDerivatives(double *qp, const double *q, double tau,
 __device__ void gpuLsrSynchrotronRadiation(double *q, double h, const GPU_LSRMDLTR_DATA &d,
                                            GPU_LSR_STATE *state) {
   double *P = q + 3;
-  double p, gamma, x, y, z, B2, irho2, delta0, delta1, factor, inner;
+  double p, x, y, z, B2, irho2, delta0, delta1, factor, inner;
   double B[3] = {0, 0, 0};
   int i;
 
-  p = P[0] * P[0] + P[1] * P[1] + P[2] * P[2];
-  gamma = sqrt(p + 1);
-  p = sqrt(p);
+  p = sqrt(P[0] * P[0] + P[1] * P[1] + P[2] * P[2]);
   x = (q[0] - 0.0) / d.k;
   y = q[1] / d.k;
   z = q[2] / d.k;
   h = h / d.k;
   gpuLsrUndulatorField(B, d, gpuLsrPoleFactor(d, z) * d.Bu, d.ku * x, d.ku * y, d.ku * z, x);
   B2 = B[0] * B[0] + B[1] * B[1] + B[2] * B[2];
-  inner = gamma * d.meMks * d.cMks / d.eMks;
+  /* 1/rho^2 for the central momentum, as in the CPU */
+  inner = d.rigidityCentral;
   irho2 = B2 / (inner * inner);
   delta1 = delta0 = (p - d.pCentral) / d.pCentral;
   if (d.synchRad)
-    delta1 -= d.radCoef * (1 + delta0) * irho2 * h;
+    delta1 -= d.radCoef * ((1 + delta0) * (1 + delta0)) * irho2 * h;
   if (d.isr) {
     double gauss = 0;
     if (state->nextDraw < d.drawCount)
@@ -19902,9 +19869,8 @@ extern "C" int gpuCudaRfcwRfOnlyMatrix(void *coord, long nParticles, int stride,
                                        double pCentral, double length,
                                        double volt, double omega,
                                        double phase, int end1Focus,
-                                       int end2Focus, double dx, double dy,
-                                       double cMks, const void *referenceKick,
-                                       const void *referenceR12,
+                                       int end2Focus, int standingWave,
+                                       double dx, double dy, double cMks,
                                        float *milliseconds) {
   cudaEvent_t start, stop;
   int threads = 256;
@@ -19917,18 +19883,15 @@ extern "C" int gpuCudaRfcwRfOnlyMatrix(void *coord, long nParticles, int stride,
   gpuRfcwRfOnlyMatrixKernel<<<blocks, threads>>>(static_cast<double *>(coord), nParticles,
                                                  stride, pCentral, length,
                                                  volt, omega, phase,
-                                                 end1Focus, end2Focus, dx, dy,
-                                                 cMks, NULL,
-                                                 static_cast<const double *>(referenceKick),
-                                                 static_cast<const double *>(referenceR12));
+                                                 end1Focus, end2Focus, standingWave,
+                                                 dx, dy, cMks, NULL);
   return launchTimedKernel(cudaSuccess, start, stop, milliseconds);
 }
 
 extern "C" int gpuCudaRfcwRfOnlyMatrixChecked(
   void *coord, long nParticles, int stride, double pCentral, double length,
   double volt, double omega, double phase, int end1Focus, int end2Focus,
-  double dx, double dy, double cMks, const void *referenceKick,
-  const void *referenceR12, void *deviceLostCount,
+  int standingWave, double dx, double dy, double cMks, void *deviceLostCount,
   long *lostCount, float *milliseconds) {
   static cudaEvent_t start = NULL, stop = NULL;
   cudaError_t cudaStatus;
@@ -19950,10 +19913,8 @@ extern "C" int gpuCudaRfcwRfOnlyMatrixChecked(
     return static_cast<int>(cudaStatus);
   gpuRfcwRfOnlyMatrixKernel<<<blocks, threads>>>(
     static_cast<double *>(coord), nParticles, stride, pCentral, length, volt,
-    omega, phase, end1Focus, end2Focus, dx, dy, cMks,
-    static_cast<long *>(deviceLostCount),
-    static_cast<const double *>(referenceKick),
-    static_cast<const double *>(referenceR12));
+    omega, phase, end1Focus, end2Focus, standingWave, dx, dy, cMks,
+    static_cast<long *>(deviceLostCount));
   status = finishTimedKernel(start, stop, milliseconds);
   if (status != static_cast<int>(cudaSuccess))
     return status;
