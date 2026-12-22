@@ -55,6 +55,16 @@
 #pragma weak get_phase_reference
 #pragma weak unused_phase_reference
 #pragma weak set_phase_reference
+#pragma weak set_phase_reference_clock
+#pragma weak get_phase_reference_clock
+#pragma weak trackingClockChangeTValue
+#pragma weak trackingClockChangeTPhaseSince
+#pragma weak set_phase_reference_omega
+#pragma weak get_phase_reference_omega
+#pragma weak changeTFiducialMarkPhase
+#pragma weak rfcaFrequencyChangedPhase
+#pragma weak rfcaNestedPrivateCopy
+#pragma weak trackingIsNested
 #pragma weak getFiducializationPidRange
 #pragma weak determineOpenSideCode
 #pragma weak interpolateApertureData
@@ -441,16 +451,13 @@ extern int gpuCudaBeamBeamKick(void *coord, long nParticles, int stride, const G
 extern int gpuCudaRfcwRfOnlyMatrix(void *coord, long nParticles, int stride,
                                    double pCentral, double length,
                                    double volt, double omega, double phase,
-                                   int end1Focus, int end2Focus,
+                                   int end1Focus, int end2Focus, int standingWave,
                                    double dx, double dy, double cMks,
-                                   const void *referenceKick,
-                                   const void *referenceR12,
                                    float *milliseconds);
 extern int gpuCudaRfcwRfOnlyMatrixChecked(
   void *coord, long nParticles, int stride, double pCentral, double length,
   double volt, double omega, double phase, int end1Focus, int end2Focus,
-  double dx, double dy, double cMks, const void *referenceKick,
-  const void *referenceR12, void *deviceLostCount,
+  int standingWave, double dx, double dy, double cMks, void *deviceLostCount,
   long *lostCount, float *milliseconds);
 extern int gpuCudaRfcwKickInitial(void *coord, void *inverseF,
                                   long nParticles, int stride,
@@ -2278,11 +2285,16 @@ static long gpuRfcwRfOnlyElementSupported(ELEMENT_LIST *eptr) {
   if (!eptr || eptr->type != T_RFCW || !eptr->p_elem)
     return 0;
   rfcw = (RFCW *)eptr->p_elem;
+  /* The matrix method uses the linear-energy-gain model (rfcaLinearGain.h, simple_rfca.c), the same code the CPU
+   * runs.  With output in CPU order the CPU's libm is wanted, so the cavity is tracked on the CPU.
+   * LSC needs the beam's average dgamma/gamma from that model, which the device doesn't form yet. */
+  if (gpuRfcaReferenceMathEnabled() || rfcw->doLSC)
+    return 0;
   if (gpuRfcwMpiUnsupported(rfcw))
     return 0;
   if (rfcw->cellLength <= 0 || rfcw->length <= 0)
     return 0;
-  if (rfcw->Q != 0 || rfcw->change_t || rfcw->linearize ||
+  if (rfcw->Q != 0 || RFCW_CHANGE_T(rfcw) || rfcw->linearize ||
       rfcw->backtrack)
     return 0;
   if ((rfcw->change_p0 || gpuRunAlwaysChangeP0) && !gpuRfcaChangeP0DeviceAllowed())
@@ -2326,7 +2338,7 @@ static long gpuRfcwRfOnlyKickElementSupported(ELEMENT_LIST *eptr) {
     return 0;
   if (rfcw->cellLength <= 0 || rfcw->length <= 0)
     return 0;
-  if (rfcw->Q != 0 || rfcw->change_t || rfcw->linearize ||
+  if (rfcw->Q != 0 || RFCW_CHANGE_T(rfcw) || rfcw->linearize ||
       rfcw->backtrack)
     return 0;
   if ((rfcw->change_p0 || gpuRunAlwaysChangeP0) && !gpuRfcaChangeP0DeviceAllowed())
@@ -2425,11 +2437,16 @@ static long gpuRfcwMatrixWakeElementSupported(ELEMENT_LIST *eptr) {
   if (!eptr || eptr->type != T_RFCW || !eptr->p_elem)
     return 0;
   rfcw = (RFCW *)eptr->p_elem;
+  /* The matrix method uses the linear-energy-gain model (rfcaLinearGain.h, simple_rfca.c), the same code the CPU
+   * runs.  With output in CPU order the CPU's libm is wanted, so the cavity is tracked on the CPU.
+   * LSC needs the beam's average dgamma/gamma from that model, which the device doesn't form yet. */
+  if (gpuRfcaReferenceMathEnabled() || rfcw->doLSC)
+    return 0;
   if (gpuRfcwMpiUnsupported(rfcw))
     return 0;
   if (rfcw->cellLength <= 0 || rfcw->length <= 0)
     return 0;
-  if (rfcw->Q != 0 || rfcw->change_t || rfcw->linearize ||
+  if (rfcw->Q != 0 || RFCW_CHANGE_T(rfcw) || rfcw->linearize ||
       rfcw->backtrack)
     return 0;
   if ((rfcw->change_p0 || gpuRunAlwaysChangeP0) && !gpuRfcaChangeP0DeviceAllowed())
@@ -2482,7 +2499,7 @@ static long gpuRfcwKickWakeElementSupported(ELEMENT_LIST *eptr) {
     return 0;
   if (rfcw->cellLength <= 0 || rfcw->length <= 0)
     return 0;
-  if (rfcw->Q != 0 || rfcw->change_t || rfcw->linearize ||
+  if (rfcw->Q != 0 || RFCW_CHANGE_T(rfcw) || rfcw->linearize ||
       rfcw->backtrack)
     return 0;
   if ((rfcw->change_p0 || gpuRunAlwaysChangeP0) && !gpuRfcaChangeP0DeviceAllowed())
@@ -2534,7 +2551,7 @@ static long gpuRfcaRemoveInvalidOnlyElementSupported(ELEMENT_LIST *eptr) {
   if (rfca->length != 0 || rfca->volt == 0 || rfca->freq != 0 ||
       rfca->phase != 0 || rfca->Q != 0)
     return 0;
-  if (rfca->change_p0 || rfca->change_t || rfca->end1Focus ||
+  if (rfca->change_p0 || RFCA_CHANGE_T(rfca) || rfca->end1Focus ||
       rfca->end2Focus || rfca->standingWave || rfca->linearize ||
       rfca->lockPhase || rfca->dx != 0 || rfca->dy != 0 ||
       rfca->backtrack)
@@ -2554,10 +2571,12 @@ static long gpuRfcaNoOpElementSupported(ELEMENT_LIST *eptr) {
    * trackRfCavityWithWakes returns before phase setup or particle access for
    * this case.  Keeping it resident is therefore exact even when FREQ and
    * other inactive RF parameters are present.  Preserve the CPU error for the
-   * one option combination checked before that early return.
+   * one option combination checked before that early return.  With CHANGE_T in effect and
+   * FREQ!=0 that branch still removes whole rf periods (and runs a collective fiducial-time
+   * search), so it is not a no-op: leave it to the CPU, which handles the clock.
    */
   return rfca->length == 0 && rfca->volt == 0 &&
-         !(rfca->change_t && rfca->Q);
+         !(RFCA_CHANGE_T(rfca) && (rfca->Q || rfca->freq));
 }
 
 static long gpuRfcaThinKickElementSupported(ELEMENT_LIST *eptr) {
@@ -2572,7 +2591,7 @@ static long gpuRfcaThinKickElementSupported(ELEMENT_LIST *eptr) {
     return 0;
   if ((rfca->change_p0 || gpuRunAlwaysChangeP0) && !gpuRfcaChangeP0DeviceAllowed())
     return 0;
-  if (rfca->change_t || rfca->end1Focus || rfca->end2Focus ||
+  if (RFCA_CHANGE_T(rfca) || rfca->end1Focus || rfca->end2Focus ||
       rfca->linearize || rfca->lockPhase || rfca->backtrack)
     return 0;
   if (rfca->standingWave && rfca->nKicks != 1 && rfca->tReference == -1)
@@ -2586,11 +2605,15 @@ static long gpuRfcaRfOnlyMatrixElementSupported(ELEMENT_LIST *eptr) {
   if (!eptr || eptr->type != T_RFCA || !eptr->p_elem)
     return 0;
   rfca = (RFCA *)eptr->p_elem;
+  /* The matrix method uses the linear-energy-gain model (rfcaLinearGain.h, simple_rfca.c), the same code the CPU
+   * runs.  With output in CPU order the CPU's libm is wanted, so the cavity is tracked on the CPU. */
+  if (gpuRfcaReferenceMathEnabled())
+    return 0;
   if (rfca->length <= 0 || rfca->volt == 0 || rfca->Q != 0)
     return 0;
   if ((rfca->change_p0 || gpuRunAlwaysChangeP0) && !gpuRfcaChangeP0DeviceAllowed())
     return 0;
-  if (rfca->change_t || rfca->linearize || rfca->lockPhase ||
+  if (RFCA_CHANGE_T(rfca) || rfca->linearize || rfca->lockPhase ||
       rfca->backtrack)
     return 0;
   if (gpuRfcwStringPresent(rfca->bodyFocusModel))
@@ -2616,7 +2639,7 @@ static long gpuRfcaRfOnlyKickElementSupported(ELEMENT_LIST *eptr) {
     return 0;
   if ((rfca->change_p0 || gpuRunAlwaysChangeP0) && !gpuRfcaChangeP0DeviceAllowed())
     return 0;
-  if (rfca->change_t || rfca->linearize || rfca->lockPhase ||
+  if (RFCA_CHANGE_T(rfca) || rfca->linearize || rfca->lockPhase ||
       rfca->backtrack)
     return 0;
   if (gpuRfcwStringPresent(rfca->bodyFocusModel))
@@ -2664,11 +2687,7 @@ static long gpuKickMapElementSupported(ELEMENT_LIST *eptr) {
       return 0;
     if (map->isr)
       return 0;
-    /* Until CPU fix 5 is committed (elegant-CPU-bugs-and-fixes.md), trackUndulatorKickMap() gives a radiation
-     * kick to the particle swapped into a lost one's place, which the device doesn't; with SYNCH_RAD the CPU
-     * tracks.  Remove with that fix. */
-    if (map->synchRad)
-      return 0;
+    /* trackUndulatorKickMap() bombs for this; leave it to the CPU so that it does */
     if (map->synchRad && map->nKicks != map->periods)
       return 0;
     if (map->tilt || map->dx || map->dy || map->dz || map->yaw)
@@ -6828,6 +6847,67 @@ static void gpuUpdateMinEligibleParticles(void) {
   }
 }
 
+/* A do_tracking() call made while another is in progress (trackingIsNested(); no known path does this at
+ * present, see do_tracking.c) tracks its test particles on the CPU and leaves the outer call's
+ * CUDA context alone.  gpuBaseInit() would otherwise clear gpuBase, and with it the outer beam's device
+ * buffer, and gpuBaseDealloc() would free the device buffers and scratch the outer call is still using.
+ * do_tracking() brackets the nested call with these two functions; in between, gpuBaseInit() makes a
+ * host-only base (as for ELEGANT_GPU_MODE=off) and gpuBaseDealloc() releases nothing. */
+#define GPU_NESTED_MAX_DEPTH 4
+static long gpuNestedDepth = 0;
+static struct {
+  GPU_BASE base;
+  double pendingExactDriftLength;
+  long pendingExactDriftCount, pendingExactDriftParticles;
+  long singleBunchBeam, trackingPass, trackingPassOffset, afterElementAperture;
+#if USE_MPI
+  long singleBunchBeamGlobal;
+#endif
+#ifdef GPU_VERIFY
+  long cpuVerificationActive;
+#endif
+} gpuNestedSaved[GPU_NESTED_MAX_DEPTH];
+
+void gpuNestedTrackingBegin(void) {
+  if (gpuNestedDepth >= GPU_NESTED_MAX_DEPTH)
+    bombElegant("too many nested tracking calls for the CUDA context (gpuNestedTrackingBegin)", NULL);
+  gpuNestedSaved[gpuNestedDepth].base = gpuBase;
+  gpuNestedSaved[gpuNestedDepth].pendingExactDriftLength = gpuPendingExactDriftLength;
+  gpuNestedSaved[gpuNestedDepth].pendingExactDriftCount = gpuPendingExactDriftCount;
+  gpuNestedSaved[gpuNestedDepth].pendingExactDriftParticles = gpuPendingExactDriftParticles;
+  gpuNestedSaved[gpuNestedDepth].singleBunchBeam = gpuSingleBunchBeam;
+  gpuNestedSaved[gpuNestedDepth].trackingPass = gpuTrackingPass;
+  gpuNestedSaved[gpuNestedDepth].trackingPassOffset = gpuTrackingPassOffset;
+  gpuNestedSaved[gpuNestedDepth].afterElementAperture = gpuAfterElementAperture;
+#if USE_MPI
+  gpuNestedSaved[gpuNestedDepth].singleBunchBeamGlobal = gpuSingleBunchBeamGlobal;
+#endif
+#ifdef GPU_VERIFY
+  gpuNestedSaved[gpuNestedDepth].cpuVerificationActive = gpuCpuVerificationActive;
+#endif
+  gpuNestedDepth++;
+}
+
+void gpuNestedTrackingEnd(void) {
+  if (gpuNestedDepth <= 0)
+    bombElegant("unbalanced nested tracking calls for the CUDA context (gpuNestedTrackingEnd)", NULL);
+  gpuNestedDepth--;
+  gpuBase = gpuNestedSaved[gpuNestedDepth].base;
+  gpuPendingExactDriftLength = gpuNestedSaved[gpuNestedDepth].pendingExactDriftLength;
+  gpuPendingExactDriftCount = gpuNestedSaved[gpuNestedDepth].pendingExactDriftCount;
+  gpuPendingExactDriftParticles = gpuNestedSaved[gpuNestedDepth].pendingExactDriftParticles;
+  gpuSingleBunchBeam = gpuNestedSaved[gpuNestedDepth].singleBunchBeam;
+  gpuTrackingPass = gpuNestedSaved[gpuNestedDepth].trackingPass;
+  gpuTrackingPassOffset = gpuNestedSaved[gpuNestedDepth].trackingPassOffset;
+  gpuAfterElementAperture = gpuNestedSaved[gpuNestedDepth].afterElementAperture;
+#if USE_MPI
+  gpuSingleBunchBeamGlobal = gpuNestedSaved[gpuNestedDepth].singleBunchBeamGlobal;
+#endif
+#ifdef GPU_VERIFY
+  gpuCpuVerificationActive = gpuNestedSaved[gpuNestedDepth].cpuVerificationActive;
+#endif
+}
+
 void gpuBaseInit(double **coord, long nOriginal, double **accepted, double **lostPart,
                  long isMaster, long lossOutputNeeded,
                  long orderSensitiveOutputNeeded, long reductionOutputNeeded,
@@ -6836,6 +6916,21 @@ void gpuBaseInit(double **coord, long nOriginal, double **accepted, double **los
   int status;
   long activeDevice;
   const char *mode = gpuMode();
+
+  if (gpuNestedDepth) {
+    /* a host-only base for a nested call (see gpuNestedTrackingBegin()); nothing else is touched */
+    memset(&gpuBase, 0, sizeof(gpuBase));
+    gpuBase.coord = coord;
+    gpuBase.accepted = accepted;
+    gpuBase.lostPart = lostPart;
+    gpuBase.nOriginal = nOriginal;
+    gpuBase.nParticles = nOriginal;
+    gpuBase.isMaster = isMaster;
+    gpuBase.hostCurrent = 1;
+    gpuBase.activeDevice = -1;
+    gpuBase.initialized = 1;
+    return;
+  }
 
   memset(&gpuBase, 0, sizeof(gpuBase));
 #ifdef GPU_VERIFY
@@ -7973,6 +8068,12 @@ void gpuDisableForRun(const char *reason) {
 }
 
 void gpuBaseDealloc(void) {
+  if (gpuNestedDepth) {
+    /* the buffers and scratch belong to the outer tracking call (see gpuNestedTrackingBegin()) */
+    gpuBase.elementOnGpu = 0;
+    gpuBase.element = NULL;
+    return;
+  }
   forceParticlesToCpu("gpuBaseDealloc");
   if (gpuVerbose || gpuBase.gpuElementCount)
     gpuDisplaySyncTimings();
@@ -8836,14 +8937,13 @@ unsupported:
   return 0;
 }
 
-/* Whether an element takes a time or phase reference that elegant sets again at the start of every
- * do_tracking() call (reset_special_elements() and delete_phase_references(), which run for each
- * call unless run_control's reset_rf_for_each_step is 0; a KICKER's is reset regardless).
- * computeTunesFromTracking() calls do_tracking() once a turn with one particle, so such an element
- * takes its reference from that particle on that turn: an RFCA then gives every particle its nominal
- * phase on every turn.  A batch tracks all turns in one call and would set the reference once, from
- * all the particles, so a beamline with such an element can't be batched, except for the plain RFCA
- * described below. */
+/* Whether an element takes a time or phase reference that elegant sets again at the start of a
+ * tracking run (reset_special_elements() and delete_phase_references(), which run for each step
+ * unless run_control's reset_rf_for_each_step is 0; a KICKER's is reset regardless).
+ * computeTunesFromTracking() tracks each particle alone, so such an element takes its reference from
+ * that particle on its first turn and keeps it.  A batch tracks all particles together and would set
+ * the reference once, from all of them, so a beamline with such an element can't be batched, except
+ * for the plain RFCA described below. */
 static long gpuElementReferenceResetEachCall(ELEMENT_LIST *eptr, ELEMENT_LIST *first,
                                              unsigned long fiducialFlag) {
   if (!eptr || !eptr->p_elem)
@@ -8859,11 +8959,11 @@ static long gpuElementReferenceResetEachCall(ELEMENT_LIST *eptr, ELEMENT_LIST *f
     /* with no voltage and no time change the reference is set but never used */
     if (rfca->volt == 0 && !rfca->change_t && !rfca->Q)
       return 0;
-    /* A plain cavity is tracked in the batch one particle at a time with its reference set again for
-     * each (simple_rf_cavity(), under gpuTuneOwnRfReference()).  Not with CHANGE_T, which moves the
+    /* A plain cavity is tracked in the batch one particle at a time, each with the reference it set on
+     * its first turn (simple_rf_cavity(), under gpuTuneOwnRfReference()).  Not with CHANGE_T, which moves the
      * tracking clock of the whole call, nor with CHANGE_P0, which rematches the central momentum to
      * the one particle, nor when another cavity uses the same PHASE_REFERENCE number: elegant then
-     * lets the first of them set the reference the others use on that turn. */
+     * lets the first of them set the reference the others use. */
     if (rfca->change_t || rfca->change_p0 || 
         (gpuEnvSet("ELEGANT_GPU_ENABLE_TUNE_RFCA_REFERENCE") &&
          !gpuEnvFlag("ELEGANT_GPU_ENABLE_TUNE_RFCA_REFERENCE")))
@@ -8929,7 +9029,7 @@ long gpu_batched_frequency_map_beamline_supported(void *beamline0) {
       if (gpuVerbose)
         fprintf(stderr,
                 "elegant CUDA: batched tune tracking disabled by %s %s#%ld: "
-                "elegant sets its reference again for each particle on each turn.\n",
+                "elegant sets its reference from each particle on its first turn.\n",
                 gpuElementTypeName(eptr), eptr->name ? eptr->name : "?",
                 eptr->occurence);
       return 0;
@@ -13958,10 +14058,12 @@ void gpu_track_through_scmult_nonlinear(long nParticles, double charge,
   data.betax = betax;
   data.betay = betay;
   data.longitudinalScale = c1 / sigma[2] * charge *
-    (uniformDistribution ? PI / 12.0 : sqrt(PI / 2.0));
+    (uniformDistribution ? PI / sqrt(12.0) : sqrt(PI / 2.0));
   data.roundBeam = fabs(sigma[0] - sigma[1]) / sigma[0] < 1e-6;
   if (data.roundBeam) {
     data.roundSigma = (sigma[0] + sigma[1]) / 2;
+    data.kxScale = dmux / betax;
+    data.kyScale = dmuy / betay;
   } else {
     double majorSigma = sigma[0];
     double minorSigma = sigma[1];
@@ -15200,6 +15302,7 @@ long gpu_track_lsrmdltr(long nParticles, void *field, double pCentral) {
   data.cMks = c_mks;
   data.eMks = e_mks;
   data.meMks = me_mks;
+  data.rigidityCentral = pCentral * particleMass * c_mks / particleCharge;
   data.periods = lsr->periods;
   data.nSteps = lsr->nSteps;
   /* rk_odeint3_na() has no limit; this one only keeps a pathological particle from holding the device */
@@ -16711,7 +16814,9 @@ static long gpuPackMultipoleTrackingWithoutSpin(GPU_MULTIPOLE_DATA *data,
     gpuInitMultipoleData(data, Po, lEffective, nSlices,
                          kquad->integration_order, kquad->expandHamiltonian);
     data->endDrift = (kquad->length - lEffective) / 2;
-    data->k1 = kquad->k1;
+    /* Fringes use the body's effective gradient: B/BORE (which takes precedence when BORE is
+     * nonzero) or K1, with FSE, as multipole_tracking2() does */
+    data->k1 = kquadK1(kquad, Po) * (1 + kquad->fse);
     data->edge1Effects = kquad->edge1_effects;
     data->edge2Effects = kquad->edge2_effects;
     data->edge1Linear = kquad->edge1Linear;
@@ -16719,10 +16824,10 @@ static long gpuPackMultipoleTrackingWithoutSpin(GPU_MULTIPOLE_DATA *data,
     data->edge1NonlinearFactor = kquad->edge1NonlinearFactor;
     data->edge2NonlinearFactor = kquad->edge2NonlinearFactor;
     if (data->edge1Effects)
-      gpuPackQuadFringeMatrices(data->edge1M1, data->edge1M2, kquad->k1,
+      gpuPackQuadFringeMatrices(data->edge1M1, data->edge1M2, data->k1,
                                 kquad->fringeIntM, kquad->fringeIntP, 1);
     if (data->edge2Effects)
-      gpuPackQuadFringeMatrices(data->edge2M1, data->edge2M2, kquad->k1,
+      gpuPackQuadFringeMatrices(data->edge2M1, data->edge2M2, data->k1,
                                 kquad->fringeIntM, kquad->fringeIntP, 0);
     data->order[0] = 1;
     if (kquad->bore)
@@ -16901,38 +17006,33 @@ static long gpuPackMultipoleTracking(GPU_MULTIPOLE_DATA *data,
            elem->type != T_DQCOR && elem->type != T_FMULT && elem->type != T_KQUSE)
     return 0;
   else {
-    /* Until CPU fixes 12 and 13 are committed (elegant-CPU-bugs-and-fixes.md), multipole_tracking2() turns
-     * the spins of a tilted KQUAD, KSEXT, KOCT, KQUSE or DQCOR by the tilt twice, and a zero-length magnet's
-     * kick makes every spin NaN.  The device does neither, so these stay on the CPU and give elegant's
-     * numbers.  Remove this block with those fixes. */
-    double tilt = 0, length = 0;
+    /* Until CPU fix 13 is committed (elegant-CPU-bugs-and-fixes.md), a zero-length magnet's kick in
+     * multipole_tracking2() makes every spin NaN.  The device does not, so these stay on the CPU and give
+     * elegant's numbers.  Remove this block with that fix.  (Fix 12, the spins of a tilted magnet turned by
+     * the tilt twice, is in: the CPU and the device now both turn them once.) */
+    double length = 0;
 
     switch (elem->type) {
     case T_KQUAD:
-      tilt = ((KQUAD *)elem->p_elem)->tilt;
       length = ((KQUAD *)elem->p_elem)->length;
       break;
     case T_KSEXT:
-      tilt = ((KSEXT *)elem->p_elem)->tilt;
       length = ((KSEXT *)elem->p_elem)->length;
       break;
     case T_KOCT:
-      tilt = ((KOCT *)elem->p_elem)->tilt;
       length = ((KOCT *)elem->p_elem)->length;
       break;
     case T_KQUSE:
-      tilt = ((KQUSE *)elem->p_elem)->tilt;
       length = ((KQUSE *)elem->p_elem)->length;
       break;
     case T_DQCOR:
-      tilt = ((DQCOR *)elem->p_elem)->tilt;
       length = ((DQCOR *)elem->p_elem)->length;
       break;
     case T_FMULT:
       length = ((FMULT *)elem->p_elem)->length;
       break;
     }
-    if (tilt || !length)
+    if (!length)
       return 0;
   }
   data->spinOffset = spinCoordOffset;
@@ -18394,7 +18494,8 @@ static void gpuPackBendPlainOptions(GPU_BEND_OPTIONS *options, ELEMENT_LIST *ept
     options->isrCoef = particleRadius * sqrt(55.0 / (24 * sqrt(3)) * pow5(Po) * 137.0359895);
   if (spinCoordOffset) {
     options->spinOffset = spinCoordOffset;
-    options->spinBrho = -particleMass * c_mks * Po / particleCharge;
+    /* electron-equivalent rigidity, as in the CPU's integrate_kick_KnL(): strengths are geometric */
+    options->spinBrho = -particleMass * c_mks * Po / particleCharge * particleRelSign;
     options->spinCharge = -particleCharge * particleRelSign;
     options->spinMassC = particleMass * c_mks;
     options->spinAnomaly = particleAnomalousMagneticMoment;
@@ -19214,6 +19315,13 @@ static long gpuPackCsbendTracking(GPU_CSBEND_DATA *data, CSBEND *csbend,
     b[8] = csbend->k8 * rho;
   }
 
+  /* as in the CPU's track_through_csbend(): FSE_DIPOLE doesn't affect the K/B strengths, while the F/G terms,
+   * added below, scale with the dipole field */
+  b[1] *= (1 + csbend->fse + csbend->fseQuadrupole) /
+          (1 + csbend->fse + csbend->fseDipole);
+  for (i = 2; i < 9; i++)
+    b[i] *= (1 + csbend->fse) / (1 + csbend->fse + csbend->fseDipole);
+
   if (csbend->xReference > 0) {
     f[0] = csbend->f1;
     f[1] = csbend->f2;
@@ -19239,12 +19347,6 @@ static long gpuPackCsbendTracking(GPU_CSBEND_DATA *data, CSBEND *csbend,
     }
   }
 
-  b[1] *= (1 + csbend->fse + csbend->fseQuadrupole) /
-          (1 + csbend->fse + csbend->fseDipole);
-  c[1] *= (1 + csbend->fse + csbend->fseQuadrupole) /
-          (1 + csbend->fse + csbend->fseDipole);
-  b[2] *= (1 + csbend->fse) / (1 + csbend->fse + csbend->fseDipole);
-  c[2] *= (1 + csbend->fse) / (1 + csbend->fse + csbend->fseDipole);
   b[0] = csbend->xKick / csbend->angle;
   c[0] = csbend->yKick / csbend->angle;
 
@@ -19268,6 +19370,9 @@ static long gpuPackCsbendTracking(GPU_CSBEND_DATA *data, CSBEND *csbend,
   fse = csbend->fse + csbend->fseDipole;
   if (fabs(fse + 1) < 1e-12)
     fse = -1 + 1e-12;
+  /* as in the CPU's track_through_csbend(): XKICK and YKICK don't scale with the dipole field */
+  b[0] /= 1 + fse;
+  c[0] /= 1 + fse;
 
   computeCSBENDFieldCoefficients(b, c, h, csbend->nonlinear,
                                  csbend->expansionOrder);
@@ -19398,7 +19503,8 @@ static long gpuPackCsbendTracking(GPU_CSBEND_DATA *data, CSBEND *csbend,
   memcpy(data->Fy, *Fy_xy, sizeof(data->Fy));
   if (spinCoordOffset) {
     data->spinOffset = spinCoordOffset;
-    data->spinFieldConversion = -1 / data->rho0 / (particleCharge / (particleMass * c_mks * Po));
+    /* electron-equivalent field, as in the CPU's integrate_csbend_ordn(): ANGLE is geometric */
+    data->spinFieldConversion = -1 / data->rho0 / (particleCharge / (particleMass * c_mks * Po)) * particleRelSign;
     data->spinH = 1 / data->rho0;
     data->spinCharge = -particleCharge * particleRelSign;
     data->spinMassC = particleMass * c_mks;
@@ -24412,7 +24518,6 @@ static long gpuRfcaRfOnlyMatrixOnDevice(long np, RFCA *rfca,
   float milliseconds = 0;
   int status;
   long lostCount = 0, remaining;
-  void *referenceKick, *referenceR12;
 
   if (np <= 0)
     return np;
@@ -24424,14 +24529,12 @@ static long gpuRfcaRfOnlyMatrixOnDevice(long np, RFCA *rfca,
   startGpuTimer();
   gpuCopyHostToDevice(np);
   gpuEnsureRfcaScratch();
-  referenceKick = gpuRfcaReferenceKicks(np, *P_central, rfca->length, volt, omega,
-                                        phase, 0, &referenceR12);
   milliseconds = 0;
   status = gpuCudaRfcwRfOnlyMatrixChecked(
     gpuBase.deviceCoord, np, (int)gpuBase.deviceStride, *P_central,
     rfca->length, volt, omega, phase, (int)rfca->end1Focus,
-    (int)rfca->end2Focus, rfca->dx, rfca->dy, c_mks, referenceKick,
-    referenceR12, gpuRfcaScratch.lostCount, &lostCount, &milliseconds);
+    (int)rfca->end2Focus, (int)rfca->standingWave, rfca->dx, rfca->dy, c_mks,
+    gpuRfcaScratch.lostCount, &lostCount, &milliseconds);
   if (status != 0)
     gpuFatalStatus("RFCA RF-only matrix kernel", status);
   gpuRecordHelperKernel(milliseconds);
@@ -24526,6 +24629,8 @@ static long gpuRfcaSetupPhaseOnDeviceWithOffset(RFCA *rfca, long np,
                                                 double *phaseOut) {
   double phase = 0, t0 = 0, omega;
   long phaseStatus;
+  RFCA rfcaCopy;
+  short nestedCopy = 0;
 
   if (!rfca || !P_central || !phaseOut)
     return 0;
@@ -24533,9 +24638,18 @@ static long gpuRfcaSetupPhaseOnDeviceWithOffset(RFCA *rfca, long np,
     return 0;
   if (rfca->phase_reference == 0)
     rfca->phase_reference = unused_phase_reference();
+  /* a nested tracking call works on a private copy of the cavity (see rfcaNestedPrivateCopy()) */
+  if (rfcaNestedPrivateCopy && (rfca = rfcaNestedPrivateCopy(rfca, &rfcaCopy)) == &rfcaCopy)
+    nestedCopy = 1;
   phaseStatus = get_phase_reference(&phase, rfca->phase_reference);
   switch (phaseStatus) {
   case REF_PHASE_RETURNED:
+    /* the CHANGE_T clock when the shared fiducial phase was set (as simple_rfca.c) */
+    if (get_phase_reference_clock)
+      get_phase_reference_clock(rfca->phase_reference, &rfca->clockMark);
+    /* the frequency that defines the shared phase (as simple_rfca.c) */
+    if (!get_phase_reference_omega || !get_phase_reference_omega(rfca->phase_reference, &rfca->omegaFiducial))
+      rfca->omegaFiducial = PIx2 * rfca->freq;
     break;
   case REF_PHASE_NOT_SET:
   case REF_PHASE_NONEXISTENT:
@@ -24556,15 +24670,27 @@ static long gpuRfcaSetupPhaseOnDeviceWithOffset(RFCA *rfca, long np,
       else
         return 0;
       rfca->phase_fiducial = -omega * t0;
+      rfca->omegaFiducial = omega;
       rfca->fiducial_seen = 1;
+      if (trackingClockChangeTValue)
+        rfca->clockMark = trackingClockChangeTValue();
     }
-    set_phase_reference(rfca->phase_reference,
-                        phase = rfca->phase_fiducial);
+    phase = rfca->phase_fiducial;
+    if (!nestedCopy) { /* a nested tracking call sets no phase reference (as simple_rfca.c) */
+      set_phase_reference(rfca->phase_reference, phase);
+      if (set_phase_reference_clock)
+        set_phase_reference_clock(rfca->phase_reference, rfca->clockMark);
+      if (set_phase_reference_omega)
+        set_phase_reference_omega(rfca->phase_reference, rfca->omegaFiducial);
+    }
     break;
   default:
     return 0;
   }
 
+  /* phase continuity across &fast_orbit_feedback frequency changes (as trackRfCavityWithWakes()) */
+  if (!rfca->lockPhase && rfcaFrequencyChangedPhase)
+    phase = rfcaFrequencyChangedPhase(rfca, phase);
   if (rfca->freq)
     rfca->t_fiducial = -rfca->phase_fiducial / (PIx2 * rfca->freq);
   else
@@ -24572,17 +24698,56 @@ static long gpuRfcaSetupPhaseOnDeviceWithOffset(RFCA *rfca, long np,
   /* DELTA_PHASE: additive offset, added after PHASE as simple_rfca.c does */
   phase += rfca->phase * PI / 180.0;
   phase += rfca->dphase * PI / 180.0;
+  /* phase of the time removed by CHANGE_T=1 on another cavity since fiducialization, at this
+   * cavity's frequency (exactly zero if none); matches trackRfCavityWithWakes() */
+  if (!RFCA_CHANGE_T(rfca) && !rfca->lockPhase && rfca->freq && trackingClockChangeTPhaseSince) {
+    phase += trackingClockChangeTPhaseSince(PIx2 * rfca->freq, rfca->clockMark);
+    /* time removed before the phase was set, if retuned since (see changeTFiducialMarkPhase()) */
+    if (changeTFiducialMarkPhase)
+      phase += changeTFiducialMarkPhase(rfca->clockMark, PIx2 * rfca->freq, rfca->omegaFiducial);
+  }
   *phaseOut = phase;
+  return 1;
+}
+
+/* PHASE_AT_CENTER for the matrix method, as in trackRfCavityWithWakes(): the fiducial time refers to the
+ * cavity center (sOffset), and the phase computed from the entrance time is shifted by
+ * omega*L/(2*beta0*c) - kappa0*L/2 so that the reference particle has phase PHASE at the center. */
+static long gpuRfcaCenterPhaseShift(RFCA *rfca, double P_central, double *shift) {
+  double omega, volt, phiE, kap0 = 0, beta0;
+
+  if (rfca->standingWave && rfca->phaseAtCenter && rfca->length)
+    printWarningForTracking("RFCA/RFCW with STANDING_WAVE=1 and PHASE_AT_CENTER=1 (the default): PHASE is the phase at the cavity center.",
+                            "This differs greatly from the phase at the entrance (by about 90 degrees for a half-wavelength cell). Set PHASE_AT_CENTER=0 to refer PHASE to the entrance.");
+  *shift = 0;
+  if (!rfca->phaseAtCenter || rfca->freq == 0 || rfca->length == 0)
+    return 1;
+  omega = PIx2 * rfca->freq;
+  volt = rfca->volt / (1e6 * particleMassMV * particleRelSign);
+  if (!rfca->linearize &&
+      rfcaLgEntrancePhaseFromCenter(P_central, volt, PI / 180 * (rfca->phase + rfca->dphase), rfca->length,
+                                    omega / c_mks, rfca->standingWave ? 0 : 1, &phiE, &kap0) != 1)
+    return 0;
+  beta0 = P_central / sqrt(sqr(P_central) + 1);
+  *shift = omega * rfca->length / (2 * beta0 * c_mks) - kap0 * rfca->length / 2;
   return 1;
 }
 
 static long gpuRfcaSetupPhaseOnDevice(RFCA *rfca, long np,
                                       double *P_central, double zEnd,
                                       double *phaseOut) {
-  if (!rfca)
+  double shift = 0;
+  if (!rfca || !P_central)
     return 0;
-  return gpuRfcaSetupPhaseOnDeviceWithOffset(rfca, np, P_central, zEnd,
-                                             rfca->length / 2, phaseOut);
+  /* thin kick (length 0) and matrix method: PHASE is the phase at the center (PHASE_AT_CENTER=1) or
+   * entrance */
+  if (!gpuRfcaCenterPhaseShift(rfca, *P_central, &shift))
+    return 0;
+  if (!gpuRfcaSetupPhaseOnDeviceWithOffset(rfca, np, P_central, zEnd,
+                                           rfca->phaseAtCenter ? rfca->length / 2 : 0.0, phaseOut))
+    return 0;
+  *phaseOut += shift;
+  return 1;
 }
 
 static void gpuRefreshRfcwRfca(RFCW *rfcw) {
@@ -24607,6 +24772,7 @@ static void gpuRefreshRfcwRfca(RFCW *rfcw) {
   rfca->dy = rfcw->dy;
   rfca->tReference = rfcw->tReference;
   rfca->linearize = rfcw->linearize;
+  rfca->phaseAtCenter = rfcw->phaseAtCenter;
   rfca->lockPhase = 0;
   rfca->backtrack = rfcw->backtrack;
   if (!rfcw->initialized) {
@@ -24747,7 +24913,6 @@ static void gpuRfcwRfOnlyMatrixCoreOnDevice(long np, RFCW *rfcw,
   double omega, volt;
   float milliseconds = 0;
   int status;
-  void *referenceKick, *referenceR12;
 
   if (np <= 0)
     return;
@@ -24758,16 +24923,13 @@ static void gpuRfcwRfOnlyMatrixCoreOnDevice(long np, RFCW *rfcw,
   volt = rfcw->volt / (1e6 * particleMassMV * particleRelSign);
   startGpuTimer();
   gpuCopyHostToDevice(np);
-  referenceKick = gpuRfcaReferenceKicks(np, *P_central, rfcw->length, volt, omega,
-                                        phase, 0, &referenceR12);
   milliseconds = 0;
   status = gpuCudaRfcwRfOnlyMatrix(gpuBase.deviceCoord, np,
                                    (int)gpuBase.deviceStride, *P_central,
                                    rfcw->length, volt, omega, phase,
                                    (int)rfcw->end1Focus,
-                                   (int)rfcw->end2Focus, dx, dy,
-                                   c_mks, referenceKick, referenceR12,
-                                   &milliseconds);
+                                   (int)rfcw->end2Focus, (int)rfcw->standingWave,
+                                   dx, dy, c_mks, &milliseconds);
   if (status != 0)
     gpuFatalStatus("RFCW RF-only matrix kernel", status);
   gpuRecordHelperKernel(milliseconds);
@@ -25761,6 +25923,8 @@ static long gpuRfcwSetupPhaseOnDeviceWithOffset(RFCW *rfcw, long np,
   RFCA *rfca;
   double phase = 0, t0 = 0, omega;
   long phaseStatus;
+  RFCA rfcaCopy;
+  short nestedCopy = 0;
 
   if (!rfcw || !P_central || !phaseOut)
     return 0;
@@ -25769,9 +25933,18 @@ static long gpuRfcwSetupPhaseOnDeviceWithOffset(RFCW *rfcw, long np,
   rfca = &rfcw->rfca;
   if (rfca->phase_reference == 0)
     rfca->phase_reference = unused_phase_reference();
+  /* a nested tracking call works on a private copy of the cavity (see rfcaNestedPrivateCopy()) */
+  if (rfcaNestedPrivateCopy && (rfca = rfcaNestedPrivateCopy(rfca, &rfcaCopy)) == &rfcaCopy)
+    nestedCopy = 1;
   phaseStatus = get_phase_reference(&phase, rfca->phase_reference);
   switch (phaseStatus) {
   case REF_PHASE_RETURNED:
+    /* the CHANGE_T clock when the shared fiducial phase was set (as simple_rfca.c) */
+    if (get_phase_reference_clock)
+      get_phase_reference_clock(rfca->phase_reference, &rfca->clockMark);
+    /* the frequency that defines the shared phase (as simple_rfca.c) */
+    if (!get_phase_reference_omega || !get_phase_reference_omega(rfca->phase_reference, &rfca->omegaFiducial))
+      rfca->omegaFiducial = PIx2 * rfca->freq;
     break;
   case REF_PHASE_NOT_SET:
   case REF_PHASE_NONEXISTENT:
@@ -25792,15 +25965,27 @@ static long gpuRfcwSetupPhaseOnDeviceWithOffset(RFCW *rfcw, long np,
       else
         return 0;
       rfca->phase_fiducial = -omega * t0;
+      rfca->omegaFiducial = omega;
       rfca->fiducial_seen = 1;
+      if (trackingClockChangeTValue)
+        rfca->clockMark = trackingClockChangeTValue();
     }
-    set_phase_reference(rfca->phase_reference,
-                        phase = rfca->phase_fiducial);
+    phase = rfca->phase_fiducial;
+    if (!nestedCopy) { /* a nested tracking call sets no phase reference (as simple_rfca.c) */
+      set_phase_reference(rfca->phase_reference, phase);
+      if (set_phase_reference_clock)
+        set_phase_reference_clock(rfca->phase_reference, rfca->clockMark);
+      if (set_phase_reference_omega)
+        set_phase_reference_omega(rfca->phase_reference, rfca->omegaFiducial);
+    }
     break;
   default:
     return 0;
   }
 
+  /* phase continuity across &fast_orbit_feedback frequency changes (as trackRfCavityWithWakes()) */
+  if (!rfca->lockPhase && rfcaFrequencyChangedPhase)
+    phase = rfcaFrequencyChangedPhase(rfca, phase);
   if (rfca->freq)
     rfca->t_fiducial = -rfca->phase_fiducial / (PIx2 * rfca->freq);
   else
@@ -25808,19 +25993,80 @@ static long gpuRfcwSetupPhaseOnDeviceWithOffset(RFCW *rfcw, long np,
   /* DELTA_PHASE: additive offset, added after PHASE as simple_rfca.c does */
   phase += rfca->phase * PI / 180.0;
   phase += rfca->dphase * PI / 180.0;
+  /* phase of the time removed by CHANGE_T=1 on another cavity since fiducialization, at this
+   * cavity's frequency (exactly zero if none); matches trackRfCavityWithWakes() */
+  if (!RFCA_CHANGE_T(rfca) && !rfca->lockPhase && rfca->freq && trackingClockChangeTPhaseSince) {
+    phase += trackingClockChangeTPhaseSince(PIx2 * rfca->freq, rfca->clockMark);
+    /* time removed before the phase was set, if retuned since (see changeTFiducialMarkPhase()) */
+    if (changeTFiducialMarkPhase)
+      phase += changeTFiducialMarkPhase(rfca->clockMark, PIx2 * rfca->freq, rfca->omegaFiducial);
+  }
   *phaseOut = phase;
-  rfcw->initialized = 1;
+  if (!nestedCopy)
+    rfcw->initialized = 1;
   return 1;
 }
 
 static long gpuRfcwSetupPhaseOnDevice(RFCW *rfcw, long np,
                                       double *P_central, double zEnd,
                                       double *phaseOut) {
-  if (!rfcw)
+  double shift = 0;
+  if (!rfcw || !P_central)
     return 0;
-  return gpuRfcwSetupPhaseOnDeviceWithOffset(rfcw, np, P_central, zEnd,
-                                             rfcw->rfca.length / 2,
-                                             phaseOut);
+  /* matrix method: PHASE is the phase at the center (PHASE_AT_CENTER=1) or entrance */
+  if (!gpuRfcaCenterPhaseShift(&rfcw->rfca, *P_central, &shift))
+    return 0;
+  if (!gpuRfcwSetupPhaseOnDeviceWithOffset(rfcw, np, P_central, zEnd,
+                                           rfcw->rfca.phaseAtCenter ? rfcw->rfca.length / 2 : 0.0, phaseOut))
+    return 0;
+  *phaseOut += shift;
+  return 1;
+}
+
+/* Kick tracking (N_KICKS>0): fiducial location and phase shift that refer PHASE to the cavity center
+ * (PHASE_AT_CENTER=1) or entrance, as trackRfCavityWithWakes() does (see rfcaKickPhaseSetup()). */
+static long gpuRfcaKickPhaseSetup(RFCA *rfca, double P_central, double *sOffset, double *shift) {
+  double lockShift = 0;
+  long nKicks = rfca->nKicks > 0 ? rfca->nKicks : 1;
+
+  *sOffset = rfca->length / nKicks / 2;
+  *shift = 0;
+  if (rfca->standingWave && rfca->phaseAtCenter && rfca->length)
+    printWarningForTracking("RFCA/RFCW with STANDING_WAVE=1 and PHASE_AT_CENTER=1 (the default): PHASE is the phase at the cavity center.",
+                            "This differs greatly from the phase at the entrance (by about 90 degrees for a half-wavelength cell). Set PHASE_AT_CENTER=0 to refer PHASE to the entrance.");
+  if (rfca->freq == 0)
+    return 1;
+  return rfcaKickPhaseSetup(P_central, rfca->volt / (1e6 * particleMassMV * particleRelSign),
+                            PI / 180 * (rfca->phase + rfca->dphase), rfca->length, nKicks, PIx2 * rfca->freq,
+                            rfca->standingWave ? 0 : 1, rfca->phaseAtCenter, sOffset, shift, &lockShift);
+}
+
+static long gpuRfcaKickSetupPhaseOnDevice(RFCA *rfca, long np, double *P_central, double zEnd,
+                                          double *phaseOut) {
+  double sOffset, shift;
+  if (!rfca || !P_central || !gpuRfcaKickPhaseSetup(rfca, *P_central, &sOffset, &shift))
+    return 0;
+  if (!gpuRfcaSetupPhaseOnDeviceWithOffset(rfca, np, P_central, zEnd, sOffset, phaseOut))
+    return 0;
+  *phaseOut += shift;
+  return 1;
+}
+
+static long gpuRfcwKickSetupPhaseOnDevice(RFCW *rfcw, long np, double *P_central, double zEnd,
+                                          double *phaseOut) {
+  double sOffset, shift;
+  RFCA rfcaKick;
+  if (!rfcw || !P_central)
+    return 0;
+  /* the RFCW's own N_KICKS, as gpuRfcwKickWakeOnDevice() uses */
+  rfcaKick = rfcw->rfca;
+  rfcaKick.nKicks = rfcw->nKicks;
+  if (!gpuRfcaKickPhaseSetup(&rfcaKick, *P_central, &sOffset, &shift))
+    return 0;
+  if (!gpuRfcwSetupPhaseOnDeviceWithOffset(rfcw, np, P_central, zEnd, sOffset, phaseOut))
+    return 0;
+  *phaseOut += shift;
+  return 1;
 }
 
 long gpu_trackRfCavityWithWakes(long np, RFCA *rfca, double **accepted,
@@ -25883,11 +26129,7 @@ long gpu_trackRfCavityWithWakes(long np, RFCA *rfca, double **accepted,
   }
 
   if (gpuRfcaRfOnlyKickElementSupported(eptr)) {
-    long nKicks = rfca->nKicks > 0 ? rfca->nKicks : 1;
-    double sectionOffset = rfca->length / nKicks / 2;
-
-    if (!gpuRfcaSetupPhaseOnDeviceWithOffset(rfca, np, P_central, zEnd,
-                                             sectionOffset, &phase)) {
+    if (!gpuRfcaKickSetupPhaseOnDevice(rfca, np, P_central, zEnd, &phase)) {
       return gpuRfcaOnCpu(np, rfca, accepted, P_central, zEnd, iPass,
                           run, charge, wake, trwake, LSCKick, wakesAtEnd,
                           "RFCA CUDA phase reference setup");
@@ -25915,13 +26157,24 @@ long gpu_trackRfCavityWithWakes(long np, RFCA *rfca, double **accepted,
       gpu_findFiducialTime(np, zEnd - rfca->length, 0, *P_central, gpuRfcwFiducialMode(rfca->fiducial));
   }
 #endif
-  if (!rfca->fiducial_seen) {
+  /* a nested tracking call leaves the cavity and its phase reference alone (as trackRfCavityWithWakes()) */
+  if (!rfca->fiducial_seen && !(trackingIsNested && trackingIsNested())) {
     rfca->phase_fiducial = 0;
+    rfca->omegaFiducial = 0; /* as trackRfCavityWithWakes() with FREQ=0 */
     rfca->fiducial_seen = 1;
+    if (trackingClockChangeTValue)
+      rfca->clockMark = trackingClockChangeTValue();
   }
-  rfca->t_fiducial = 0;
-  if (rfca->phase_reference && set_phase_reference)
+  if (!(trackingIsNested && trackingIsNested()))
+    rfca->t_fiducial = 0;
+  if (rfca->phase_reference && set_phase_reference && !(trackingIsNested && trackingIsNested())) {
     set_phase_reference(rfca->phase_reference, 0);
+    /* keep the CHANGE_T clock and frequency of the original fiducialization, as simple_rfca.c does */
+    if (set_phase_reference_clock)
+      set_phase_reference_clock(rfca->phase_reference, rfca->clockMark);
+    if (set_phase_reference_omega)
+      set_phase_reference_omega(rfca->phase_reference, rfca->omegaFiducial);
+  }
   return gpu_removeInvalidParticles(np, accepted, zEnd, *P_central);
 }
 long gpu_track_through_rfcw(long np, RFCW *rfcw, double **accepted,
@@ -25965,9 +26218,7 @@ long gpu_track_through_rfcw(long np, RFCW *rfcw, double **accepted,
       if (!gpuRfcwSetupPhaseOnDevice(rfcw, np, P_central, zEnd, &phase))
         gpuRequiredFailure("RFCW CUDA phase reference setup failed under MPI");
     } else {
-      long nKicks = rfcw->nKicks > 0 ? rfcw->nKicks : 1;
-
-      if (!gpuRfcwSetupPhaseOnDeviceWithOffset(rfcw, np, P_central, zEnd, rfcw->length / nKicks / 2, &phase))
+      if (!gpuRfcwKickSetupPhaseOnDevice(rfcw, np, P_central, zEnd, &phase))
         gpuRequiredFailure("RFCW CUDA phase reference setup failed under MPI");
     }
     switch (path) {
@@ -25990,11 +26241,8 @@ long gpu_track_through_rfcw(long np, RFCW *rfcw, double **accepted,
   }
 
   if (gpuRfcwRfOnlyKickElementSupported(eptr)) {
-    long nKicks = rfcw->nKicks > 0 ? rfcw->nKicks : 1;
-    double sectionOffset = rfcw->length / nKicks / 2;
 
-    if (!gpuRfcwSetupPhaseOnDeviceWithOffset(rfcw, np, P_central, zEnd,
-                                             sectionOffset, &phase))
+    if (!gpuRfcwKickSetupPhaseOnDevice(rfcw, np, P_central, zEnd, &phase))
       return gpuRfcwOnCpu(np, rfcw, accepted, P_central, zEnd, run, iPass,
                           charge, "RFCW CUDA phase reference setup");
     return gpuRfcwKickWakeOnDevice(np, rfcw, accepted, P_central, zEnd,
@@ -26015,16 +26263,13 @@ long gpu_track_through_rfcw(long np, RFCW *rfcw, double **accepted,
   }
 
   if (gpuRfcwKickWakeElementSupported(eptr)) {
-    long nKicks = rfcw->nKicks > 0 ? rfcw->nKicks : 1;
-    double sectionOffset = rfcw->length / nKicks / 2;
 
     gpuPrepareRfcwWakeData(rfcw);
     if (!gpuWakeDataSupported(&rfcw->wake) ||
         !gpuTrwakeDataSupported(&rfcw->trwake))
       return gpuRfcwOnCpu(np, rfcw, accepted, P_central, zEnd, run, iPass,
                           charge, "RFCW unsupported CUDA wake option");
-    if (!gpuRfcwSetupPhaseOnDeviceWithOffset(rfcw, np, P_central, zEnd,
-                                             sectionOffset, &phase))
+    if (!gpuRfcwKickSetupPhaseOnDevice(rfcw, np, P_central, zEnd, &phase))
       return gpuRfcwOnCpu(np, rfcw, accepted, P_central, zEnd, run, iPass,
                           charge, "RFCW CUDA phase reference setup");
     return gpuRfcwKickWakeOnDevice(np, rfcw, accepted, P_central, zEnd,
