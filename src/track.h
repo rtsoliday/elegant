@@ -302,6 +302,12 @@ extern int comp_IDs(const void *coord1, const void *coord2);
 
 #define malloc_verify(n) 1
 
+/* A time (or other value) held as an unevaluated sum hi + lo of two doubles (double-double),
+   about 106 bits on any IEEE platform; used for the tracking clock (simple_rfca.c) */
+typedef struct {
+  double hi, lo;
+} CLOCK_DD;
+
 typedef struct {
   double *sz, *xMax, *yMax, *dx, *dy;
   long points;
@@ -961,6 +967,9 @@ typedef struct {
   long *CxMemNum, *CyMemNum, *CxpMemNum, *CypMemNum, *CtMemNum, *CdeltaMemNum, *SdeltaMemNum;
   long *durationMemNum, *chargeMemNum, *particlesMemNum;
   long *sliceFound;
+  /* Set at the start of each (non-test) do_tracking() call; the first in-range write of that call starts
+   * the page and clears it, whether that write comes from do_tracking() or from inside a CSR element */
+  short pagePending;
 } SLICE_OUTPUT;
 
 
@@ -1243,7 +1252,7 @@ extern char *entity_text[N_TYPES];
 #define N_SOLE_PARAMS 7
 #define N_HCOR_PARAMS 11
 #define N_VCOR_PARAMS 11
-#define N_RFCA_PARAMS 20
+#define N_RFCA_PARAMS 21
 #define N_ELSE_PARAMS 0
 #define N_HMON_PARAMS 12
 #define N_VMON_PARAMS 12
@@ -1309,7 +1318,7 @@ extern char *entity_text[N_TYPES];
 #define N_CSRDRIFT_PARAMS 27
 #define N_REMCOR_PARAMS 6
 #define N_MAPSOLENOID_PARAMS 18
-#define N_RFCW_PARAMS 42
+#define N_RFCW_PARAMS 43
 #define N_REFLECT_PARAMS 1
 #define N_CLEAN_PARAMS 7
 #define N_TWISSELEMENT_PARAMS 22
@@ -1668,10 +1677,24 @@ typedef struct {
     double dx, dy;
     double tReference;
     short linearize, lockPhase;
+    short phaseAtCenter;
     /* for internal use only: */
     short fiducial_seen, backtrack;
     double phase_fiducial, t_fiducial;
+    CLOCK_DD clockMark; /* CHANGE_T clock at fiducialization (see trackingClockChangeTValue) */
+    short changeTSuppressed; /* CHANGE_T!=0 ignored: an earlier cavity already has it (set per
+                                do_tracking call by checkRFCAChangeTConflicts) */
+    double changeTFreq;        /* CHANGE_T cavity: frequency of its most recent time removal */
+    CLOCK_DD changeTFreqClock; /* CHANGE_T clock when that frequency took effect (see
+                                  rfcaChangeTNoteFrequency in simple_rfca.c) */
+    double omegaFiducial;      /* angular frequency that defines phase_fiducial (= -omegaFiducial*t0) */
+    short freqChanged;         /* FREQ changed by &fast_orbit_feedback since the phase reference was set */
+    double freqChangeRefPhase; /* that reference phase, and the same corrected to keep the cavity phase */
+    double freqChangePhase;    /*   continuous across the changes (see rfcaNoteFrequencyChange) */
     } RFCA;
+/* Effective CHANGE_T: only the first RFCA/RFCW in the beamline with CHANGE_T!=0 removes time;
+   later ones are treated as CHANGE_T=0 (clock-compensated) cavities. */
+#define RFCA_CHANGE_T(r) ((r)->change_t && !(r)->changeTSuppressed)
 
 /* names and storage structure for modulated RF cavity physical parameters */
 extern PARAMETER modrf_param[N_MODRF_PARAMS] ;
@@ -1687,6 +1710,7 @@ typedef struct {
     long fiducial_seen;
     double phase_fiducial; /* -omega0*t0 */
     SDDS_DATASET *SDDSrec;
+    CLOCK_DD clockMark; /* CHANGE_T clock at fiducialization (see trackingClockChangeTValue) */
     } MODRF;
 
 /* names and storage structure for beam-position-monitor physical parameters */
@@ -2405,6 +2429,9 @@ typedef struct {
     MULTIPOLE_DATA totalMultipoleData;  /* generated when randomization takes place */
     MULTIPOLE_DATA steeringMultipoleData;
     } KQUAD;
+/* KQUAD geometric gradient K1 (1/m^2) at reference momentum Pref (beta*gamma), excluding FSE.
+ * If BORE is nonzero, B/BORE takes precedence and the stored K1 is ignored. */
+double kquadK1(KQUAD *kquad, double Pref);
 
 /* names and storage structure for magnifier physical parameters */
 typedef struct {
@@ -2637,6 +2664,7 @@ typedef struct {
     long n_Vpts, n_Ppts, n_fpts;
     double phase_fiducial;
     long fiducial_seen;
+    CLOCK_DD clockMark; /* CHANGE_T clock at fiducialization (see trackingClockChangeTValue) */
     } RAMPRF;
 
 /* names and storage structure for momentum ramp */
@@ -2947,7 +2975,7 @@ typedef struct {
     double Vr, Vi;             /* real, imaginary components of voltage phasor at t=tlast */
     double last_t;             /* time at which last particle was seen (register-reduced) */
     double last_phase;         /* phase at t=last_t */
-    double last_omega;         /* omega at t=last_t */
+    double last_omegaFactor;   /* FREQ_WAVEFORM factor f/f0 at previous lookup (0: none yet); V is rescaled by sqrt(now/last) */
     double last_Q;             /* loaded Q at t=last_t */
     double last_clockOffset;   /* trackingClockOffset() at t=last_t; damping uses true elapsed time = (t-last_t)+(clockNow-last_clockOffset) */
     double last_clockPhase;    /* trackingClockPhase(omega) at t=last_t; phase advance adds (clockPhaseNow-last_clockPhase) for a non-harmonic mode */
@@ -3406,6 +3434,7 @@ typedef struct {
     double LSCLowFrequencyCutoff0, LSCLowFrequencyCutoff1;
     double LSCHighFrequencyCutoff0, LSCHighFrequencyCutoff1, LSCRadiusFactor;
     long wakesAtEnd;
+    short phaseAtCenter;
     /* for internal use only: */
     short initialized, backtrack;
     RFCA rfca;
@@ -3413,6 +3442,7 @@ typedef struct {
     WAKE wake;
     LSCKICK LSCKick;
     } RFCW;
+#define RFCW_CHANGE_T(w) ((w)->change_t && !(w)->rfca.changeTSuppressed) /* see RFCA_CHANGE_T */
 
 /* names and storage structure for SR effects */
 extern PARAMETER sreffects_param[N_SREFFECTS_PARAMS];
@@ -3453,9 +3483,17 @@ typedef struct {
 
 /* space charge multipole element */
 typedef struct {
+  double sigma[3];
+  unsigned long generation; /* zero until sizes have been recorded */
+} SCMULT_BUNCH_HISTORY;
+
+typedef struct {
     /* values for internal use: */
   long flag;
   double lastSigma[3]; /* values of sigmax, sigmay, sigmaz on last pass */
+  SCMULT_BUNCH_HISTORY *lastSigmaBunch;
+  long lastSigmaBunches;  /* number of bunches allocated in lastSigmaBunch */
+  unsigned long lastSigmaGeneration;
 } SCMULT;          
 
 extern PARAMETER bmapxy_param[N_BMAPXY_PARAMS];
@@ -4220,6 +4258,17 @@ long determine_bend_flags(ELEMENT_LIST *eptr, long edge1_effects, long edge2_eff
    sets this flag to leave WATCH flushing to each WATCH's FLUSH_INTERVAL (user-controlled)
    and flushes the WATCH pages once at teardown (flushFofbWatchPages). */
 #define SUPPRESS_WATCH_FLUSH     0x200000UL
+/* The call continues the tracking run of the previous do_tracking call (the same particles, later
+   passes), so it skips what starts a run: it keeps the tracking clock and the CHANGE_T cavity, doesn't
+   reset the rf (reset_rf_for_each_step acts once a step), doesn't re-establish the energy profile
+   (with FIRST_BEAM_IS_FIDUCIAL it uses the one the run set) or apply n_passes_fiducial, and keeps the
+   drift CSR state.  Set by fast_orbit_feedback on every step after the first, by tune tracking on every
+   turn after the first and for a second interval (CTFT_CONTINUE), and by the tracking-based closed
+   orbit on every turn after the first. */
+#define CONTINUE_TRACKING_RUN    0x400000UL
+/* The call tracks the beam of the &track command (set at its track_beam() calls in elegant.c, not by &optimize or
+   any other command).  run_control's n_passes_fiducial applies only to such a call, when it is the fiducial beam. */
+#define TRACK_COMMAND            0x800000UL
 /* return values for get_reference_phase and check_reference_phase */
 #define REF_PHASE_RETURNED 1
 #define REF_PHASE_NOT_SET  2
@@ -4389,11 +4438,22 @@ extern long computeSliceMoments(double C[6], double S[6][6],
 			 double minValue, double maxValue);
 double correctedEmittance(double S[6][6], double eta[4], long i1, long i2,
 			  double *beta, double *alpha);
-void performSliceAnalysisOutput(SLICE_OUTPUT *sliceOutput, double **particle, long particles, 
-				long newPage, long step, double Po, double charge, 
+void performSliceAnalysisOutput(SLICE_OUTPUT *sliceOutput, double **particle, long particles,
+				long step, double Po, double charge,
 				char *elementName, double elementPosition,
 				long timeGiven);
 void clearSliceAnalysis();
+
+/* Integrated strengths of a multipole element as tracking applies them (see multipoleStrengths()) */
+typedef struct {
+  double K1L;         /* normal quadrupole, 1/m */
+  double J1L;         /* skew quadrupole from SEXT/KSEXT J1, 1/m */
+  double K2L;         /* normal sextupole, 1/m^2 */
+  double K3L;         /* normal octupole, 1/m^3 */
+  double fieldLength; /* length of the field region (LEFFECTIVE for QUAD/KQUAD when positive), m */
+  double tilt;
+} MULTIPOLE_STRENGTHS;
+long multipoleStrengths(ELEMENT_LIST *elem, double Pref, MULTIPOLE_STRENGTHS *ms);
 void performSliceAnalysis(SLICE_OUTPUT *sliceOutput, double **particle, long particles, 
 			  double Po, double charge, long timeGiven);
 void setupSliceAnalysis(NAMELIST_TEXT *nltext, RUN *run, 
@@ -4427,6 +4487,8 @@ extern VMATRIX *determineMatrix(RUN *run, ELEMENT_LIST *eptr, double *startingCo
 VMATRIX *determineMatrixHigherOrder(RUN *run, ELEMENT_LIST *eptr, double *startingCoord, double *stepSize, long order);
 extern void determineRadiationMatrix(VMATRIX *Mr, RUN *run, ELEMENT_LIST *eptr, double *startingCoord, double *D, long slices, long sliceEtilted, long order);
 extern void determineRadiationMatrix1(VMATRIX *Mr, RUN *run, ELEMENT_LIST *eptr, double *startingCoord, double *D, long ignoreRadiation, double *z, long iSlice);
+extern ELEMENT_LIST *getChangeTProducer(void);
+extern void forbidChangeTModification(const char *command, ELEMENT_LIST *eptr, long iParam);
 extern void set_up_watch_point(WATCH *watch, RUN *run, long occurence, char *previousElementName, long previousElementOccurence,
 			       long i_pass, ELEMENT_LIST *eptr, int64_t IDSlotsPerBunch);
 extern void set_up_slice_point(SLICE_POINT *slice, RUN *run, long occurence, char *previousElementName, int64_t IDSlotsPerBunch);
@@ -4510,6 +4572,7 @@ void fofbStoreBpmTick(ELEMENT_LIST *eptr, double xReading, double yReading);
 /* FOFB-owned steering-element intake, routed here from add_steering_element when
    a &steering_element command sets target="fast_orbit_feedback" */
 long fofbAddSteerElem(long plane, char *name, char *item, char *element_type, double tweek, double limit,
+                      double resolution,
                       long start_occurence, long end_occurence, long occurence_step,
                       double s_start, double s_end, LINE_LIST *beamline, RUN *run, long verbose);
 
@@ -4567,6 +4630,10 @@ void track_through_mkicker(double **part, int64_t np, MKICKER *kicker, double p_
 
 extern long simple_rf_cavity(double **part, int64_t np, RFCA *rfca, double **accepted, double *P_central,
                              double zEnd);
+#ifdef HAVE_GPU
+void rfcaForgetTuneReferences(double **rows, int64_t n);
+void rfcaRemapTuneReferences(const long *oldIndex, long n);
+#endif
 extern long track_through_rfcw(double **part, int64_t np, RFCW *rfcw, double **accepted, double *P_central, 
                                double zEnd, RUN *run, long i_pass, CHARGE *charge);
 extern long modulated_rf_cavity(double **part, int64_t np, MODRF *modrf, double P_central, double zEnd,
@@ -4574,6 +4641,10 @@ extern long modulated_rf_cavity(double **part, int64_t np, MODRF *modrf, double 
 extern void set_up_kicker(KICKER *kicker);
 extern void add_to_particle_energy(double *coord, double timeOfFlight, double Po, double dgamma);
 extern void identifyRfcaBodyFocusModel(void *pElem, long type, short *matrixMethod, short *useSRSModel, short *twFocusing1);
+/* Frozen-phase linear-energy-gain RF cavity model shared by rf_cavity_matrix() and matrix-method tracking */
+extern double rfcaSincDerivative(double u, long m);
+extern long rfcaSolveSlipRate(double G0, double Pz0, double pt2, double dGMax, double psi, double L,
+                              double k, double iBw, double *kappa);
 
 #define FID_MODE_LIGHT       0x0001UL
 #define FID_MODE_TMEAN       0x0002UL
@@ -4683,6 +4754,9 @@ void setupTwissAnalysisRequest(NAMELIST_TEXT *nltext, RUN *run,
 #define CTFT_INCLUDE_X  0x0001UL
 #define CTFT_INCLUDE_Y  0x0002UL
 #define CTFT_USE_MATRIX 0x0004UL
+/* the call continues the particles' tracking run from an earlier call (e.g., the second interval of a
+   frequency map or tune footprint): its first turn doesn't start a new run (see CONTINUE_TRACKING_RUN) */
+#define CTFT_CONTINUE   0x0008UL
 long computeTunesFromTracking(double *tune, double *amp, VMATRIX *M, LINE_LIST *beamline, RUN *run,
 			      double *startingCoord, 
 			      double xAmplitude, double yAmplitude, double deltaOffset, long turns, long turnOffset,
@@ -5025,6 +5099,12 @@ extern long pepper_pot_plate(double **initial, PEPPOT *peppot, int64_t np, doubl
 extern long get_phase_reference(double *phase, long phase_ref_number);
 extern long set_phase_reference(long phase_ref_number, double phase);
 extern void delete_phase_references(void);
+/* CHANGE_T clock value (trackingClockChangeTValue()) recorded when a phase reference is set; elements
+   that share or re-assert a reference use it to compensate for time CHANGE_T removes after fiducialization */
+extern void set_phase_reference_clock(long phase_ref_number, CLOCK_DD clockMark);
+extern long get_phase_reference_clock(long phase_ref_number, CLOCK_DD *clockMark);
+extern void set_phase_reference_omega(long phase_ref_number, double omega);
+extern long get_phase_reference_omega(long phase_ref_number, double *omega);
 extern long unused_phase_reference(void);
 extern double get_reference_phase(long phase_ref, double phase0);
 
@@ -5287,6 +5367,25 @@ double trackingClockOffset(void);
 /* (omega*trueOffset) reduced to [0,2*PI) in extended precision; a non-harmonic
    time-dependent consumer adds the across-gap difference of this to its phase */
 double trackingClockPhase(double omega);
+/* CHANGE_T-only clock (excludes the step_frequency base): total time removed by CHANGE_T=1 so far,
+   in extended precision, and helpers giving the time and the phase (omega*time reduced to [0,2*PI))
+   elapsed on that clock since a recorded mark.  Used by rf cavities that do not have CHANGE_T=1 to
+   recover the true rf phase; both return exactly 0 when no time has been removed since the mark. */
+CLOCK_DD trackingClockChangeTValue(void);
+double trackingClockChangeTSince(CLOCK_DD mark);
+double trackingClockOffsetExcludingChangeT(void);
+double trackingClockChangeTPhaseSince(double omega, CLOCK_DD mark);
+double changeTFiducialMarkPhase(CLOCK_DD mark, double omega, double omegaFiducial);
+void rfcaNoteFrequencyChange(RFCA *rfca, double dOmega, double t);
+long trackingIsNested(void);
+long trackingIsActive(void);
+RFCA *rfcaNestedPrivateCopy(RFCA *rfca, RFCA *copy);
+double rfcaFrequencyChangedPhase(RFCA *rfca, double referencePhase);
+/* RFCA/RFCW phase-convention setup (simple_rfca.c; model in rfcaLinearGain.h) */
+long rfcaLgEntrancePhaseFromCenter(double P0, double dGMax, double phiC, double L, double k, double iBw,
+                                   double *phiEntrance, double *kappa0);
+long rfcaKickPhaseSetup(double P0, double dGMax, double phi, double L, long N, double omega, double iBw,
+                        int atCenter, double *sOffset, double *shift, double *lockShift);
 long binTransverseTimeDistribution(double **posItime, double *pz, long *pbin, double tmin,
                                    double dt, long nb, double *time, double **part, double Po, int64_t np,
                                    double dx, double dy, long xPower, long yPower);
