@@ -100,6 +100,7 @@ void track_through_trwake(double **part0, int64_t np0, TRWAKE *wakeData, double 
                             (charge && wakeData->bunchedBeamMode) ? charge->idSlotsPerBunch : 0, Po, &time0, &ibParticle, &ipBucket, &npBucket, &nBuckets, -1);
 
     for (iBucket = 0; iBucket < nBuckets; iBucket++) {
+      tmean = 0;
       if (wakeData->bunchedBeamMode && 
           ((wakeData->startBunch>=0 && iBucket<wakeData->startBunch) ||
            (wakeData->endBunch>=0 && iBucket>wakeData->endBunch)))
@@ -111,6 +112,12 @@ void track_through_trwake(double **part0, int64_t np0, TRWAKE *wakeData, double 
         pbin = trealloc(pbin, sizeof(*pbin) * (max_np = np));
         pz = trealloc(pz, sizeof(*pz) * np);
       } else {
+#if USE_MPI
+        /* A distributed worker with no particles in this bucket must still join its collectives. */
+        if (isSlave && distributedBeam)
+          np = npBucket ? npBucket[iBucket] : 0;
+        else
+#endif
         if ((np = npBucket[iBucket]) == 0)
           continue;
 #ifdef DEBUG
@@ -126,26 +133,33 @@ void track_through_trwake(double **part0, int64_t np0, TRWAKE *wakeData, double 
           pz = trealloc(pz, sizeof(*pz) * np);
           max_np = np;
         }
-        for (ip = tmean = 0; ip < np; ip++) {
+        for (ip = 0; ip < np; ip++) {
           time[ip] = time0[ipBucket[iBucket][ip]];
-          tmean += time[ip];
           pz[ip] = 0;
           memcpy(part[ip], part0[ipBucket[iBucket][ip]], sizeof(double) * totalPropertiesPerParticle);
         }
-        if (np > 0)
-          tmean /= np;
       }
 
       tmax = -(tmin = DBL_MAX);
-      find_min_max(&tmin, &tmax, time, np);
+#if USE_MPI
+      if (!(isSlave && distributedBeam) || np)
+#endif
+        find_min_max(&tmin, &tmax, time, np);
 #ifdef DEBUG
       printf("WAKE: tmin=%21.15le, tmax=%21.15le, tmax-tmin=%21.15le, np=%" PRId64 "\n", tmin, tmax, tmax - tmin, np);
       fflush(stdout);
 #endif
 #if USE_MPI
-      if (isSlave && distributedBeam)
+      if (isSlave && distributedBeam) {
         find_global_min_max(&tmin, &tmax, np, workers);
+        if (tmin > tmax)
+          continue;
+        if (wakeData->n_bins)
+          tmean = computeAverage_p(time, np, workers);
+      } else
 #endif
+      if (np)
+        compute_average(&tmean, time, np);
       if (isSlave || !distributedBeam) {
         if ((tmax - tmin) > (wakeData->t[wakeData->wakePoints - 1] - wakeData->t[0])) {
           fprintf(stderr, "The beam is longer than the transverse wake function.\nThis would produce unphysical results.\n");
@@ -159,6 +173,7 @@ void track_through_trwake(double **part0, int64_t np0, TRWAKE *wakeData, double 
         if (wakeData->n_bins) {
           tmin = tmean - dt * wakeData->n_bins / 2.0;
           nb = wakeData->n_bins;
+          tmax = tmin + dt * (nb - 1);
         } else {
           nb = (tmax - tmin) / dt + 3;
           tmin -= dt;
@@ -358,7 +373,7 @@ void applyTransverseWakeKicks(double **part, double *time, double *pz, long *pbi
 }
 
 typedef struct {
-  char *key;
+  char *filename, *tColumn, *WxColumn, *WyColumn;
   long points;
   double *t, *Wx, *Wy;
 } WAKE_DATA;
@@ -366,11 +381,17 @@ typedef struct {
 static WAKE_DATA *storedWake = NULL;
 static long storedWakes = 0;
 
+/* Compare optional column names: equal if both NULL, unequal if only one is NULL */
+static long trwakeNamesMatch(const char *s1, const char *s2) {
+  if (!s1 || !s2)
+    return s1 == s2;
+  return strcmp(s1, s2) == 0;
+}
+
 void set_up_trwake(TRWAKE *wakeData, RUN *run, long pass, long particles, CHARGE *charge) {
   SDDS_DATASET SDDSin;
   double tmin, tmax;
   long iw;
-  char *key;
 #if SDDS_MPI_IO
   /* All the processes will read the wake file, but not in parallel.
    Zero the Memory when call  SDDS_InitializeInput */
@@ -413,15 +434,11 @@ void set_up_trwake(TRWAKE *wakeData, RUN *run, long pass, long particles, CHARGE
   if (wakeData->WyColumn && !strlen(wakeData->WyColumn))
     bombElegant("supply valid column name for WyColumn for TRWAKE element", NULL);
 
-  key = tmalloc(sizeof(*key) * (strlen(wakeData->inputFile) + strlen(wakeData->tColumn) +
-                                (wakeData->WxColumn ? strlen(wakeData->WxColumn) : 4) +
-                                (wakeData->WyColumn ? strlen(wakeData->WyColumn) : 4) +
-                                10));
-  sprintf(key, "%s.%s.%s.%s", wakeData->inputFile, wakeData->tColumn,
-          wakeData->WxColumn ? wakeData->WxColumn : "NULL",
-          wakeData->WyColumn ? wakeData->WyColumn : "NULL");
   for (iw = 0; iw < storedWakes; iw++) {
-    if (strcmp(storedWake[iw].key, key) == 0)
+    if (strcmp(storedWake[iw].filename, wakeData->inputFile) == 0 &&
+        strcmp(storedWake[iw].tColumn, wakeData->tColumn) == 0 &&
+        trwakeNamesMatch(storedWake[iw].WxColumn, wakeData->WxColumn) &&
+        trwakeNamesMatch(storedWake[iw].WyColumn, wakeData->WyColumn))
       break;
   }
   if (iw == storedWakes) {
@@ -505,9 +522,14 @@ void set_up_trwake(TRWAKE *wakeData, RUN *run, long pass, long particles, CHARGE
     SDDS_Terminate(&SDDSin);
 
     /* record in wake storage */
-    if (!(storedWake = SDDS_Realloc(storedWake, sizeof(*storedWake) * (storedWakes + 1))))
+    if (!(storedWake = SDDS_Realloc(storedWake, sizeof(*storedWake) * (storedWakes + 1))) ||
+        !SDDS_CopyString(&storedWake[storedWakes].filename, wakeData->inputFile) ||
+        !SDDS_CopyString(&storedWake[storedWakes].tColumn, wakeData->tColumn))
       SDDS_Bomb("Memory allocation failure (WAKE)");
-    storedWake[storedWakes].key = key;
+    storedWake[storedWakes].WxColumn = storedWake[storedWakes].WyColumn = NULL;
+    if ((wakeData->WxColumn && !SDDS_CopyString(&storedWake[storedWakes].WxColumn, wakeData->WxColumn)) ||
+        (wakeData->WyColumn && !SDDS_CopyString(&storedWake[storedWakes].WyColumn, wakeData->WyColumn)))
+      SDDS_Bomb("Memory allocation failure (WAKE)");
     storedWake[storedWakes].t = wakeData->t;
     storedWake[storedWakes].Wx = wakeData->W[0];
     storedWake[storedWakes].Wy = wakeData->W[1];
