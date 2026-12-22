@@ -30,4 +30,7 @@ If it is desirable to align the IDs to the beam, the IDs can be yawed. A positiv
 tilt the ID so that it is colinear with a beam that has been kicked by a positive horizontal
 steering angle.
 The \verb|YAW_END| parameter defines which end of the ID is held fixed when the yaw is applied.
+The kick for each of the \verb|N_KICKS| slices is computed at the slice center, using the transverse offset
+of the yawed device at that location. With \verb|N_KICKS=1|, the yaw therefore only shifts the device by the
+offset of its center (none if \verb|YAW_END=0|), so several kicks should be used to represent a yawed device.
 
