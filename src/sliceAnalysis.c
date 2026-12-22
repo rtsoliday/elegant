@@ -178,6 +178,7 @@ void setupSliceAnalysis(NAMELIST_TEXT *nltext, RUN *run,
   sliceOutput->finalValuesOnly = final_values_only;
   sliceOutput->sStart = s_start;
   sliceOutput->sEnd = s_end;
+  sliceOutput->pagePending = 0;
 
   if (!(sliceOutput->enx = malloc(sizeof(*(sliceOutput->enx)) * (n_slices + 2))) ||
       !(sliceOutput->eny = malloc(sizeof(*(sliceOutput->eny)) * (n_slices + 2))) ||
@@ -395,7 +396,7 @@ long defineSliceParameters(SLICE_OUTPUT *sliceOutput, long slice) {
 }
 
 void performSliceAnalysisOutput(SLICE_OUTPUT *sliceOutput, double **particle, long particles,
-                                long newPage, long step, double Po, double charge,
+                                long step, double Po, double charge,
                                 char *elementName, double elementPosition,
                                 long timeGiven) {
   SDDS_DATASET *SDDSout;
@@ -412,7 +413,10 @@ void performSliceAnalysisOutput(SLICE_OUTPUT *sliceOutput, double **particle, lo
        sliceOutput->sEnd < elementPosition))
     return;
   SDDSout = &(sliceOutput->SDDSout);
-  if (newPage) {
+  /* do_tracking() sets pagePending when it starts; the first write that gets here, from do_tracking() or
+   * from inside a CSR element, starts that call's page */
+  if (sliceOutput->pagePending) {
+    sliceOutput->pagePending = 0;
     sliceOutput->rows = 0;
     if (!SDDS_StartPage(SDDSout, 1) ||
         !SDDS_SetParameters(SDDSout, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE,
@@ -438,7 +442,8 @@ void performSliceAnalysisOutput(SLICE_OUTPUT *sliceOutput, double **particle, lo
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
   }
   for (slice = 0; slice <= sliceOutput->nSlices + 1; slice++) {
-    if (slice == 1 && sliceOutput->nSlices == 0)
+    /* With n_slices<=1 only slot 0 has columns (see setupSliceAnalysis) */
+    if (slice == 1 && sliceOutput->nSlices <= 1)
       break;
     if (!SDDS_SetRowValues(SDDSout, SDDS_SET_BY_INDEX | SDDS_PASS_BY_VALUE,
                            sliceOutput->rows,
@@ -520,6 +525,18 @@ static long sliceMoments(long slice, double aveCoord[6], double S[6][6], double 
   return count;
 }
 
+/* Mark the moment-derived quantities of one slot as unavailable (too few or no particles) */
+static void setSlicePlaceholder(SLICE_OUTPUT *sliceOutput, long slice) {
+  sliceOutput->enx[slice] = sliceOutput->eny[slice] =
+    sliceOutput->ecnx[slice] = sliceOutput->ecny[slice] =
+    sliceOutput->betacx[slice] = sliceOutput->betacy[slice] =
+    sliceOutput->alphacx[slice] = sliceOutput->alphacy[slice] =
+    sliceOutput->Cx[slice] = sliceOutput->Cy[slice] =
+    sliceOutput->Cxp[slice] = sliceOutput->Cyp[slice] =
+    sliceOutput->Cdelta[slice] = sliceOutput->Ct[slice] =
+    sliceOutput->Sdelta[slice] = DBL_MAX;
+}
+
 void performSliceAnalysis(SLICE_OUTPUT *sliceOutput, double **particle, long particles,
                           double Po, double charge, long timeGiven) {
   double *sSave = NULL;
@@ -535,20 +552,16 @@ void performSliceAnalysis(SLICE_OUTPUT *sliceOutput, double **particle, long par
 #endif
 
   if (!particles) {
-    printf("no particles left---can't compute slice analysis");
+    printf("no particles left---can't compute slice analysis\n");
     fflush(stdout);
-    /* fill in some dummy values */
-    for (slice = 0; slice < sliceOutput->nSlices + 1; slice++) {
-      sliceOutput->enx[slice] = sliceOutput->eny[slice] =
-        sliceOutput->ecnx[slice] = sliceOutput->ecny[slice] =
-        sliceOutput->betacx[slice] = sliceOutput->betacy[slice] =
-        sliceOutput->alphacx[slice] = sliceOutput->alphacy[slice] =
-        sliceOutput->Cx[slice] = sliceOutput->Cy[slice] =
-        sliceOutput->Cxp[slice] = sliceOutput->Cyp[slice] =
-        sliceOutput->Cdelta[slice] = sliceOutput->duration[slice] =
-        sliceOutput->Sdelta[slice] = sliceOutput->charge[slice] =
-        sliceOutput->particles[slice] = DBL_MAX;
+    /* Fill every slot that is written, including the average (nSlices+1), and the dispersion, with
+     * DBL_MAX so that an empty beam is unmistakable rather than showing values from an earlier call */
+    for (slice = 0; slice <= sliceOutput->nSlices + 1; slice++) {
+      setSlicePlaceholder(sliceOutput, slice);
+      sliceOutput->duration[slice] = sliceOutput->charge[slice] = sliceOutput->particles[slice] = DBL_MAX;
     }
+    for (i = 0; i < 4; i++)
+      sliceOutput->eta[i] = DBL_MAX;
     return;
   }
 
@@ -653,9 +666,12 @@ void performSliceAnalysis(SLICE_OUTPUT *sliceOutput, double **particle, long par
       count = sliceMoments(slice, aveCoord, S, particle, particles, tMin, tMax, onDevice, deviceCount,
                            deviceC, deviceS);
       sliceOutput->particles[slice] = count;
-      if (count < 2)
+      if (count < 2) {
+        /* Too few particles for moments: placeholders, not values left from an earlier call */
         sliceOutput->sliceFound[slice] = 0;
-      else {
+        setSlicePlaceholder(sliceOutput, slice);
+        sliceOutput->charge[slice] = (charge * count) / particles;
+      } else {
         slicesFound++;
         sliceOutput->sliceFound[slice] = 1;
 
@@ -667,12 +683,12 @@ void performSliceAnalysis(SLICE_OUTPUT *sliceOutput, double **particle, long par
         sliceOutput->Ct[slice] = aveCoord[4];
         sliceOutput->Cdelta[slice] = aveCoord[5];
         sliceOutput->Sdelta[slice] = sqrt(S[5][5]);
-        sliceOutput->enx[slice] = Po * SAFE_SQRT(S[0][0] * S[1][1] - sqr(S[0][1]));
-        sliceOutput->eny[slice] = Po * SAFE_SQRT(S[2][2] * S[3][3] - sqr(S[2][3]));
-        sliceOutput->ecnx[slice] = Po * correctedEmittance(S, sliceOutput->eta, 0, 1,
+        sliceOutput->enx[slice] = Po * (1 + aveCoord[5]) * SAFE_SQRT(S[0][0] * S[1][1] - sqr(S[0][1]));
+        sliceOutput->eny[slice] = Po * (1 + aveCoord[5]) * SAFE_SQRT(S[2][2] * S[3][3] - sqr(S[2][3]));
+        sliceOutput->ecnx[slice] = Po * (1 + aveCoord[5]) * correctedEmittance(S, sliceOutput->eta, 0, 1,
                                                            &sliceOutput->betacx[slice],
                                                            &sliceOutput->alphacx[slice]);
-        sliceOutput->ecny[slice] = Po * correctedEmittance(S, sliceOutput->eta, 2, 3,
+        sliceOutput->ecny[slice] = Po * (1 + aveCoord[5]) * correctedEmittance(S, sliceOutput->eta, 2, 3,
                                                            &sliceOutput->betacy[slice],
                                                            &sliceOutput->alphacy[slice]);
         sliceOutput->enx[nSlices + 1] += sliceOutput->enx[slice];
@@ -696,8 +712,13 @@ void performSliceAnalysis(SLICE_OUTPUT *sliceOutput, double **particle, long par
       }
     }
 
-    if (!slicesFound)
-      bombElegant("No valid slices found for slice property computation.", NULL);
+    if (!slicesFound) {
+      /* E.g., only one particle is left.  Slice 0 (the whole beam) is still valid. */
+      setSlicePlaceholder(sliceOutput, nSlices + 1);
+      sliceOutput->charge[nSlices + 1] = sliceOutput->particles[nSlices + 1] =
+        sliceOutput->duration[nSlices + 1] = DBL_MAX;
+      slicesFound = 1; /* leaves the placeholders unchanged below */
+    }
 
     sliceOutput->enx[nSlices + 1] /= slicesFound;
     sliceOutput->eny[nSlices + 1] /= slicesFound;
