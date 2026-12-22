@@ -121,21 +121,21 @@ void showUsageOrGreeting(unsigned long mode) {
 #if USE_MPI
 #  if HAVE_GPU
   char *USAGE = "usage: mpirun -np <number of processes> gpu-Pelegant <inputfile> [-macro=<tag>=<value>,[...]] [-rpnDefns=<filename>] [-configuration=<filename>]";
-  char *GREETING = "This is gpu-Pelegant 2026.5Beta1 ALPHA RELEASE, "__DATE__
+  char *GREETING = "This is gpu-Pelegant 2027.1Beta1 ALPHA RELEASE, "__DATE__
     ", by M. Borland, K. Amyx, J. Calvey, M. Carla', N. Carmignani, AJ Dick, Z. Duan, M. Ehrlichman, L. Emery, W. Guo, J.R. King, N. Kuklev, R. Lindberg, I.V. Pogorelov, V. Sajaev, R. Soliday, Y.-P. Sun, M. Wallbank, C.-X. Wang, Y. Wang, Y. Wu, and A. Xiao.\nParallelized by Y. Wang, H. Shang, and M. Borland.";
 #  else
   char *USAGE = "usage: mpirun -np <number of processes> Pelegant <inputfile> [-macro=<tag>=<value>,[...]] [-rpnDefns=<filename>] [-configuration=<filename>]";
-  char *GREETING = "This is elegant 2026.5Beta1 "__DATE__
+  char *GREETING = "This is elegant 2027.1Beta1 "__DATE__
     ", by M. Borland, J. Calvey, M. Carla', N. Carmignani, AJ Dick, Z. Duan, M. Ehrlichman, L. Emery, W. Guo, N. Kuklev, R. Lindberg, V. Sajaev, R. Soliday, Y.-P. Sun, M. Wallbank, C.-X. Wang, Y. Wang, Y. Wu, and A. Xiao.\nParallelized by Y. Wang, H. Shang, and M. Borland.";
 #  endif
 #else
 #  if HAVE_GPU
   char *USAGE = "usage: gpu-elegant {<inputfile>|-pipe=in} [-macro=<tag>=<value>,[...]] [-rpnDefns=<filename>] [-configuration=<filename>] [-ompThreads=<positive-integer>]";
-  char *GREETING = "This is gpu-elegant 2026.5Beta1 ALPHA RELEASE, "__DATE__
+  char *GREETING = "This is gpu-elegant 2027.1Beta1 ALPHA RELEASE, "__DATE__
     ", by M. Borland, K. Amyx, J. Calvey, M. Carla', N. Carmignani, AJ Dick, Z. Duan, M. Ehrlichman, L. Emery, W. Guo, J.R. King, N. Kuklev, R. Lindberg, I.V. Pogorelov, V. Sajaev, R. Soliday, Y.-P. Sun, M. Wallbank, C.-X. Wang, Y. Wang, Y. Wu, and A. Xiao.";
 #  else
   char *USAGE = "usage: elegant {<inputfile>|-pipe=in} [-macro=<tag>=<value>,[...]] [-rpnDefns=<filename>] [-configuration=<filename>]";
-  char *GREETING = "This is elegant 2026.5Beta1, "__DATE__
+  char *GREETING = "This is elegant 2027.1Beta1, "__DATE__
     ", by M. Borland, J. Calvey, M. Carla', N. Carmignani, AJ Dick, Z. Duan, M. Ehrlichman, L. Emery, W. Guo, N. Kuklev, R. Lindberg, V. Sajaev, R. Soliday, Y.-P. Sun, M. Wallbank, C.-X. Wang, Y. Wang, Y. Wu, and A. Xiao.";
 #  endif
 #endif
@@ -1358,7 +1358,7 @@ int main(int argc, char **argv)
               if (commandCode == TRACK && correct.track_before_and_after) {
                 track_beam(&run_conditions, &run_control, &error_control, &optimize.variables,
                            beamline, &beam, output_data,
-                           PRECORRECTION_BEAM, 0, &finalCharge);
+                           PRECORRECTION_BEAM + TRACK_COMMAND, 0, &finalCharge);
                 /* This is needed to put the original bunch back in the tracking buffer, since it may
                  * be needed as the starting point for orbit/trajectory correction
                  */
@@ -1587,7 +1587,7 @@ int main(int argc, char **argv)
                          beamline, &beam, output_data,
                          (use_linear_chromatic_matrix ? LINEAR_CHROMATIC_MATRIX : 0) +
                          (longitudinal_ring_only ? LONGITUDINAL_RING_ONLY : 0) +
-                         (ibs_only ? IBS_ONLY_TRACKING : 0),
+                         (ibs_only ? IBS_ONLY_TRACKING : 0) + TRACK_COMMAND,
                          0, &finalCharge);
               break;
             case ANALYZE_MAP:
