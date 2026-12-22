@@ -57,7 +57,9 @@ long trackKickMap(
     bombElegant("YAW_END parameter must be -1, 0, or 1", NULL);
   yawOffset = map->length / 2 * (map->yawEnd + 1.0) * tan_yaw;
 
-  radCoef = sqr(particleCharge) * pow3(pRef) / (6 * PI * epsilon_o * sqr(c_mks) * particleMass);
+  /* The classical loss is applied only with SYNCH_RAD; ISR alone gives only the quantum fluctuations, as in
+   * other elements */
+  radCoef = map->synchRad ? sqr(particleCharge) * pow3(pRef) / (6 * PI * epsilon_o * sqr(c_mks) * particleMass) : 0;
   isrCoef = particleRadius * sqrt(55.0 / (24 * sqrt(3)) * pow5(pRef) * 137.0359895);
 
   for (ik = 0; ik < nKicks; ik++) {
@@ -73,8 +75,10 @@ long trackKickMap(
         /* 2. apply the kicks 
          * use interpolation to get dxp and dyp 
          */
+        /* The kick is applied at the slice center, dist + length/2 from the entrance, which is where the
+         * yawed device's transverse offset must be evaluated (dist alone sampled half a slice upstream) */
         if (!interpolateKickMap(&dxp, &dyp, map,
-                                coord[0] - dist * tan_yaw + yawOffset, coord[2])) {
+                                coord[0] - (dist + length / 2) * tan_yaw + yawOffset, coord[2])) {
           /* particle is lost */
           swapParticles(particle[ip], particle[iTop]);
           if (accepted)
