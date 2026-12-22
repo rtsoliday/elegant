@@ -88,7 +88,7 @@ void transformEmittances(double **coord, int64_t np, double pCentral, EMITTANCEE
 #  define GPU_HOST_BEGIN {
 #  define GPU_HOST_END }
 #endif
-void checkRFCAChangeTConflicts(LINE_LIST *beamline);
+void checkRFCAChangeTConflicts(LINE_LIST *beamline, unsigned long flags);
 
 ELEMENT_LIST *findBeamlineMatrixElement(ELEMENT_LIST *eptr);
 void trackLongitudinalOnlyRing(double **part, int64_t np, VMATRIX *M, double *alpha);
@@ -252,7 +252,72 @@ static long gpuReductionOutputRequested(RUN *run, unsigned long flags) {
 }
 #endif
 
-long do_tracking(
+/* A do_tracking() call made while another is in progress is a probe of the machine as it is at that moment, not
+ * a tracking run of its own.  (The tracking for tune shift with amplitude, run from the twiss update at the start
+ * of a pass, was such a call; compute_twiss_parameters() no longer does it during tracking, so no known path
+ * nests at present, but these protections remain.)  It must leave the state of the outer run alone: the CHANGE_T
+ * cavity selection and tracking clock, the rf phase references and fiducial phases, the momentum profile, and
+ * the element values set by modulations, ramps, links, and feedback.  trackingIsNested() tells the code
+ * concerned that it is in such a call. */
+static long trackingDepth = 0;
+long trackingIsNested(void) {
+  return trackingDepth > 1;
+}
+/* Whether a do_tracking() call is in progress (e.g., for a twiss update made at the start of a pass) */
+long trackingIsActive(void) {
+  return trackingDepth > 0;
+}
+
+static long doTrackingCall(BEAM *beam, double **coord, int64_t nOriginal, long *effort, LINE_LIST *beamline,
+                           double *P_central, double **accepted, BEAM_SUMS **sums_vs_z, long *n_z_points,
+                           TRAJECTORY *traj_vs_z, RUN *run, long step, unsigned long flags, long n_passes,
+                           long passOffset, SASEFEL_OUTPUT *sasefel, SLICE_OUTPUT *sliceAnalysis,
+                           double *finalCharge, double **lostParticles, ELEMENT_LIST *startElem);
+
+long do_tracking(BEAM *beam, double **coord, int64_t nOriginal, long *effort, LINE_LIST *beamline,
+                 double *P_central, double **accepted, BEAM_SUMS **sums_vs_z, long *n_z_points,
+                 TRAJECTORY *traj_vs_z, RUN *run, long step, unsigned long flags, long n_passes,
+                 long passOffset, SASEFEL_OUTPUT *sasefel, SLICE_OUTPUT *sliceAnalysis,
+                 double *finalCharge, double **lostParticles, ELEMENT_LIST *startElem) {
+  long result;
+#if USE_MPI
+  long distributedBeamSaved = 0;
+  parallelMode parallelStatusSaved = parallelStatus;
+  int partOnMasterSaved = partOnMaster;
+#endif
+  trackingDepth++;
+#if USE_MPI
+  if (trackingDepth > 1) {
+    /* A nested call tracks test particles that every rank holds identically (as closed_orbit.c does), even when
+     * the outer run has a distributed beam; otherwise the master's particles would never be tracked. */
+    distributedBeamSaved = distributedBeam;
+    distributedBeam = 0;
+  }
+#endif
+#ifdef HAVE_GPU
+  if (trackingDepth > 1)
+    /* a nested call tracks on the CPU and leaves the outer call's CUDA context alone */
+    gpuNestedTrackingBegin();
+#endif
+  result = doTrackingCall(beam, coord, nOriginal, effort, beamline, P_central, accepted, sums_vs_z, n_z_points,
+                          traj_vs_z, run, step, flags, n_passes, passOffset, sasefel, sliceAnalysis, finalCharge,
+                          lostParticles, startElem);
+#ifdef HAVE_GPU
+  if (trackingDepth > 1)
+    gpuNestedTrackingEnd();
+#endif
+#if USE_MPI
+  if (trackingDepth > 1) {
+    distributedBeam = distributedBeamSaved;
+    parallelStatus = parallelStatusSaved;
+    partOnMaster = partOnMasterSaved;
+  }
+#endif
+  trackingDepth--;
+  return result;
+}
+
+static long doTrackingCall(
                  /* Either the beam pointer or the coord pointer must be supplied, but not both */
                  BEAM *beam,
                  double **coord,
@@ -295,6 +360,9 @@ long do_tracking(
   ELEMENT_LIST *eptr, *eptrPred, *eptrCLMatrix = NULL;
   double sMaxTransmittedMonitor; /* maximum s coordinate of transmitted particles at MONI, HMON, or VMON */
   static int sMaxTransmittedMonitorMemory = -1;
+  short nested;         /* call made within another do_tracking call (see trackingIsNested()) */
+  short continuing;     /* call continues the previous call's tracking run (see CONTINUE_TRACKING_RUN) */
+  short fiducialBeam;   /* the call tracks &track's fiducial beam (n_passes_fiducial applies) */
   int64_t nToTrack;     /* number of particles being tracked */
   int64_t nLeft;        /* number of those that are left after a tracking routine returns */
   int64_t nLost = 0;    /* accumulated number lost */
@@ -321,7 +389,7 @@ long do_tracking(
   char *name;
 #endif
   long check_nan, sums_allocated = 0;
-  long elementsTracked, sliceAnDone = 0;
+  long elementsTracked;
   CHARGE *charge;
   static long warnedAboutChargePosition = 0;
   unsigned long classFlags = 0;
@@ -510,9 +578,17 @@ long do_tracking(
   check_nan = 1;
   eptr = beamline->elem;
 
+  /* Each tracking call starts a new slice-analysis page at its first output, wherever that comes from
+   * (an element inside s_start..s_end, or a CSRCSBEND/CSRDRIFT internal output) */
+  if (!(flags & TEST_PARTICLES) && sliceAnalysis && sliceAnalysis->active)
+    sliceAnalysis->pagePending = 1;
+
 #ifdef HAVE_GPU
-  /* The lost rows go to the host for a losses file, and for slice analysis after each element, which
-   * elegant makes before it drops the particles an element just lost */
+  /* The lost rows go to the host when loss coordinates are wanted (LOSS_COORDINATES_NEEDED or a losses
+   * file).  Per-element slice analysis is also listed: it once analyzed every particle, lost or not, before
+   * the losses were dropped.  It now runs after the generic filters and reads only the nLeft survivors, so
+   * that term is conservative; removing it would let more elements stay on the device and needs GPU
+   * verification first. */
   gpuBaseInit(coord, nOriginal, accepted, NULL, isMaster,
               (flags & LOSS_COORDINATES_NEEDED) ||
                 (run && run->losses && run->losses[0] &&
@@ -522,7 +598,8 @@ long do_tracking(
               gpuOrderSensitiveOutputRequested(beamline, run, flags),
               gpuReductionOutputRequested(run, flags),
               run && run->always_change_p0,
-              run && run->backtrack);
+              /* chaos_map's forward/backward tracking backtracks a reversed copy of the line in a forward run */
+              (run && run->backtrack) || (beamline->flags & BEAMLINE_BACKTRACKING));
   gpuSetBunchAssignments(coord, nOriginal, beam ? beam->id_slots_per_bunch : 0);
 #  if USE_MPI
   if (distributedBeam && run->load_balancing_on == 1)
@@ -533,8 +610,25 @@ long do_tracking(
   gpuElementHooks = gpuElementHooksNeeded();
 #endif
 
-  flags |= beamline->fiducial_flag;
-  if ((flags & FIRST_BEAM_IS_FIDUCIAL && !(flags & FIDUCIAL_BEAM_SEEN)) || !(flags & FIRST_BEAM_IS_FIDUCIAL)) {
+  nested = trackingIsNested();
+  /* the fiducial beam of the &track command (first_is_fiducial): the only tracking n_passes_fiducial applies to.
+   * Tested on the caller's flags, before beamline->fiducial_flag is added.  A precorrection beam doesn't become
+   * the fiducial beam. */
+  fiducialBeam = (flags & TRACK_COMMAND) && (flags & FIRST_BEAM_IS_FIDUCIAL) && !(flags & FIDUCIAL_BEAM_SEEN) &&
+                 !(flags & (TEST_PARTICLES + PRECORRECTION_BEAM));
+  if (nested)
+    /* a nested call doesn't reset the rf (see trackingIsNested()) */
+    flags = (flags | beamline->fiducial_flag) & ~RESET_RF_FOR_EACH_STEP;
+  else
+    flags |= beamline->fiducial_flag;
+  /* A call that continues the previous call's tracking run (see CONTINUE_TRACKING_RUN) doesn't start a new
+   * one: no new energy profile (with FIRST_BEAM_IS_FIDUCIAL it uses the one the run set), no
+   * n_passes_fiducial, no rf reset, no CSR reset, and it keeps the clock and the CHANGE_T cavity. */
+  continuing = !nested && (flags & CONTINUE_TRACKING_RUN);
+  if (continuing && (flags & FIRST_BEAM_IS_FIDUCIAL))
+    flags |= FIDUCIAL_BEAM_SEEN;
+  if (!nested && !continuing &&
+      ((flags & FIRST_BEAM_IS_FIDUCIAL && !(flags & FIDUCIAL_BEAM_SEEN)) || !(flags & FIRST_BEAM_IS_FIDUCIAL))) {
     /* this is required just in case rf elements etc. have previously
      * been activated by computation of correction matrices or trajectory
      * correction.
@@ -542,7 +636,10 @@ long do_tracking(
     if (!(flags & SILENT_RUNNING) && !(flags & TEST_PARTICLES)) {
       printMessageAndTime(stdout, "This step establishes energy profile vs s (fiducial beam).\n");
     }
-    if (run->n_passes_fiducial > 0)
+    if (run->n_passes_fiducial > 0 && fiducialBeam)
+      /* n_passes_fiducial is for &track's fiducial beam only, not for every call that sets the energy profile
+       * (e.g., without first_is_fiducial, every step, or each test-particle run, or another command's own
+       * fiducialization) */
       n_passes = run->n_passes_fiducial;
     flags &= ~FIDUCIAL_BEAM_SEEN;
     while (eptr) {
@@ -550,18 +647,24 @@ long do_tracking(
       eptr = eptr->succ;
     }
   }
-  if (flags & RESET_RF_FOR_EACH_STEP) {
+  if ((flags & RESET_RF_FOR_EACH_STEP) && !continuing) {
+    /* reset_rf_for_each_step acts once a step, not once a call */
     delete_phase_references();
     reset_special_elements(beamline, RESET_INCLUDE_RF);
     if (!(flags & SILENT_RUNNING) && !(flags & TEST_PARTICLES)) {
       printMessageAndTime(stdout, "Rf phases/references reset.\n");
     }
   }
-  reset_driftCSR();
-  resetTrackingClock(); /* Bundle P2: zero the CHANGE_T accum for this do_tracking call (per step);
-                           the P1 step_frequency base, set in track_beam, is untouched */
-
-  checkRFCAChangeTConflicts(beamline);
+  if (!continuing)
+    reset_driftCSR();
+  if (!nested) {
+    /* a nested call keeps the outer run's clock and CHANGE_T cavity (see trackingIsNested()) */
+    if (!continuing)
+      resetTrackingClock(); /* Bundle P2: zero the CHANGE_T accum for this do_tracking call (per step);
+                               the P1 step_frequency base, set in track_beam, is untouched.
+                               FOFB continues the clock across its steps instead. */
+    checkRFCAChangeTConflicts(beamline, flags);
+  }
 
 #ifdef DEBUG_CRASH
   printMessageAndTime(stdout, "do_tracking checkpoint 0.3\n");
@@ -662,18 +765,19 @@ long do_tracking(
 #ifdef DEBUG_CRASH
       printMessageAndTime(stdout, "do_tracking checkpoint 0.41\n");
 #endif
-      if (applyElementModulations(&(run->modulationData), beamline, *P_central, coord, nToTrack, run, i_pass)) {
+      /* a nested call leaves the element values the outer run has set for this pass (see trackingIsNested()) */
+      if (!nested && applyElementModulations(&(run->modulationData), beamline, *P_central, coord, nToTrack, run, i_pass)) {
         beamline->flags &= ~BEAMLINE_CONCAT_CURRENT;
         beamline->flags &= ~BEAMLINE_TWISS_CURRENT;
       }
 #ifdef DEBUG_CRASH
       printMessageAndTime(stdout, "do_tracking checkpoint 0.42\n");
 #endif
-      if (applyElementRamps(&(run->rampData), beamline, *P_central, run, i_pass)) {
+      if (!nested && applyElementRamps(&(run->rampData), beamline, *P_central, run, i_pass)) {
         beamline->flags &= ~BEAMLINE_CONCAT_CURRENT;
         beamline->flags &= ~BEAMLINE_TWISS_CURRENT;
       }
-      if (fofbActive && fofbUpdateActuators(beamline, run, i_pass)) {
+      if (!nested && fofbActive && fofbUpdateActuators(beamline, run, i_pass)) {
         beamline->flags &= ~BEAMLINE_CONCAT_CURRENT;
         beamline->flags &= ~BEAMLINE_TWISS_CURRENT;
       }
@@ -681,7 +785,7 @@ long do_tracking(
       printMessageAndTime(stdout, "do_tracking checkpoint 0.43\n");
 #endif
 
-      if (beamline->links) {
+      if (beamline->links && !nested) {
         sprintf(s, "%.15e sto p_central  %ld sto turn", *P_central, i_pass);
         rpn(s);
         rpn_clear();
@@ -836,6 +940,12 @@ long do_tracking(
 
         if (getSCMULTSpecCount()) {
           /* prepare space charge effects calculation  */
+          /* starting Twiss parameters, used by accumulateSCMULT() for the first element of the beamline */
+          void setSCMULTStartTwiss(TWISS *twiss0);
+          void resetSCMULTHistory(void);
+          setSCMULTStartTwiss(beamline && beamline->elem_twiss == beamline->elem ? beamline->twiss0 : NULL);
+          if (!nested && !(flags & TEST_PARTICLES) && i_pass == 0)
+            resetSCMULTHistory();
 #ifdef HAVE_GPU
           if (!gpu_scmult_can_initialize_on_gpu(nToTrack) &&
               !gpu_scmult_can_skip_cpu(nToTrack, beam ? beam->id_slots_per_bunch : 0))
@@ -1228,7 +1338,9 @@ long do_tracking(
           trackingContext.elementName = eptr->name;
           trackingContext.element = eptr;
           trackingContext.elementOccurrence = eptr->occurence;
-          trackingContext.sliceAnalysis = sliceAnalysis ? (sliceAnalysis->finalValuesOnly ? NULL : sliceAnalysis) : NULL;
+          /* No CSR-internal slice output during test-particle tracking, which never starts a page (as for the
+           * per-element output) */
+          trackingContext.sliceAnalysis = (sliceAnalysis && !(flags & TEST_PARTICLES) && !sliceAnalysis->finalValuesOnly) ? sliceAnalysis : NULL;
           trackingContext.zStart = last_z;
           trackingContext.zEnd = z;
           trackingContext.step = step;
@@ -3197,7 +3309,8 @@ long do_tracking(
                     !(classFlags & (UNIDIAGNOSTIC & (~UNIPROCESSOR)))) {
                   do_match_energy(coord, nLeft, P_central, 0);
                 }
-                eptr->Pref_output_fiducial = *P_central;
+                if (!nested) /* a nested call doesn't redefine the momentum profile */
+                  eptr->Pref_output_fiducial = *P_central;
               } else {
                 if (*P_central != eptr->Pref_output_fiducial)
                   set_central_momentum(coord, nLeft, eptr->Pref_output_fiducial, P_central);
@@ -3206,15 +3319,16 @@ long do_tracking(
               if (!(classFlags & (UNIDIAGNOSTIC & (~UNIPROCESSOR))))
                 /* If it is a Diagnostic element, nothing needs to be done */
                 do_match_energy(coord, nLeft, P_central, 0);
-              eptr->Pref_output_fiducial = *P_central;
-            } else if (!(flags & FIDUCIAL_BEAM_SEEN))
+              if (!nested)
+                eptr->Pref_output_fiducial = *P_central;
+            } else if (!(flags & FIDUCIAL_BEAM_SEEN) && !nested)
               eptr->Pref_output_fiducial = *P_central;
 #ifdef DEBUG_CRASH
             printMessageAndTime(stdout, "do_tracking checkpoint 12: ");
             printf("element %s#%ld, %ld particles, %ld left\n", eptr->name, eptr->occurence, nToTrack, nLeft);
             fflush(stdout);
 #endif
-            if (eptr->Pref_output_fiducial == 0)
+            if (eptr->Pref_output_fiducial == 0 && !nested)
               bombElegant("problem with fiducialization. Seek expert help!", NULL);
             if (i_pass == passOffset && traj_vs_z) {
               /* collect trajectory data--used mostly by trajectory correction routines */
@@ -3239,7 +3353,9 @@ long do_tracking(
                     coord = copyParticlesToCpuReadOnly("trajectory centroid below CUDA reduction threshold");
 #endif
                   for (i = 0; i < 6; i++) {
-                    for (j = sum = 0; j < nToTrack; j++)
+                    /* Only the nLeft survivors: particles lost in this element sit beyond nLeft
+                     * with loss coordinates */
+                    for (j = sum = 0; j < nLeft; j++)
                       sum += coord[j][i];
                     traj_vs_z[i_traj].centroid[i] = sum / nLeft;
                   }
@@ -3254,26 +3370,6 @@ long do_tracking(
             printf("element %s#%ld, %ld particles, %ld left\n", eptr->name, eptr->occurence, nToTrack, nLeft);
             fflush(stdout);
 #endif
-            if (!(flags & TEST_PARTICLES) && sliceAnalysis && sliceAnalysis->active && !sliceAnalysis->finalValuesOnly) {
-#if USE_MPI
-              if (!(classFlags & UNIPROCESSOR)) { /* This function will be parallelized in the future */
-                printf("performSliceAnalysisOutput is not supported in parallel mode currently.\n");
-                MPI_Barrier(MPI_COMM_WORLD); /* Make sure the information can be printed before aborting */
-                MPI_Abort(MPI_COMM_WORLD, 1);
-              }
-#endif
-#ifdef HAVE_GPU
-              /* performSliceAnalysis() takes its sums from the device when only the device has the beam */
-              if (!gpu_slice_moments_available(nToTrack))
-                coord = copyParticlesToCpuReadOnly("performSliceAnalysisOutput");
-#endif
-              performSliceAnalysisOutput(sliceAnalysis, coord, nToTrack,
-                                         !sliceAnDone, step,
-                                         *P_central,
-                                         charge ? charge->macroParticleCharge * nToTrack : 0.0,
-                                         eptr->name, z, 0);
-              sliceAnDone = 1;
-            }
 #ifdef DEBUG_CRASH
             printMessageAndTime(stdout, "do_tracking checkpoint 14: ");
             printf("element %s#%ld, %ld particles, %ld left\n", eptr->name, eptr->occurence, nToTrack, nLeft);
@@ -3323,16 +3419,39 @@ long do_tracking(
               }
             }
 
+            /* Slice analysis comes after the generic NaN/amplitude and obstruction filtering above, so
+             * that it sees the same surviving particles as the sigma and centroid output */
+            if (!(flags & TEST_PARTICLES) && sliceAnalysis && sliceAnalysis->active && !sliceAnalysis->finalValuesOnly) {
+#if USE_MPI
+              if (!(classFlags & UNIPROCESSOR)) { /* This function will be parallelized in the future */
+                printf("performSliceAnalysisOutput is not supported in parallel mode currently.\n");
+                MPI_Barrier(MPI_COMM_WORLD); /* Make sure the information can be printed before aborting */
+                MPI_Abort(MPI_COMM_WORLD, 1);
+              }
+#endif
+#ifdef HAVE_GPU
+              /* performSliceAnalysis() takes its sums from the device when only the device has the beam */
+              if (!gpu_slice_moments_available(nLeft))
+                coord = copyParticlesToCpuReadOnly("performSliceAnalysisOutput");
+#endif
+              /* Use nLeft, not nToTrack: particles lost in this element sit beyond nLeft with
+               * coord[4]=loss position and coord[5]=absolute momentum, and must not be analyzed */
+              performSliceAnalysisOutput(sliceAnalysis, coord, nLeft, step,
+                                         *P_central,
+                                         charge ? charge->macroParticleCharge * nLeft : 0.0,
+                                         eptr->name, z, 0);
+            }
+
             if (getSCMULTSpecCount() && (entity_description[eptr->type].flags & HAS_LENGTH) && 
                 !(flags & TEST_PARTICLES)) {
               /* calcaulate beam size at exit of element for use in space  charge calculation with SCMULT */
               /* need special care for element with 0 length but phase space rotation */
               if (((DRIFT *)eptr->p_elem)->length > 0.0) {
 #ifdef HAVE_GPU
-                if (!gpu_scmult_can_skip_cpu(nToTrack, beam ? beam->id_slots_per_bunch : 0))
+                if (!gpu_scmult_can_skip_cpu(nLeft, beam ? beam->id_slots_per_bunch : 0))
                   coord = forceParticlesToCpu("accumulateSCMULT");
 #endif
-                accumulateSCMULT(coord, nToTrack, *P_central, eptr, beam ? beam->id_slots_per_bunch: 0);
+                accumulateSCMULT(coord, nLeft, *P_central, eptr, beam ? beam->id_slots_per_bunch: 0);
               }
             }
 
@@ -3444,13 +3563,10 @@ long do_tracking(
             if (!gpu_slice_moments_available(nToTrack))
               coord = copyParticlesToCpuReadOnly("performSliceAnalysisOutput");
 #endif
-            performSliceAnalysisOutput(sliceAnalysis, coord, nToTrack,
-                                       !sliceAnDone, step,
+            performSliceAnalysisOutput(sliceAnalysis, coord, nToTrack, step,
                                        *P_central,
                                        charge ? charge->macroParticleCharge * nToTrack : 0.0,
                                        eptrPred->name, eptrPred->end_pos, 0);
-
-            sliceAnDone = 1;
           }
 
           if (effort) {
@@ -6833,7 +6949,25 @@ long do_tracking(
           bombElegantVA("BEAMBEAM distribution type %s not recognized", bb->distribution);
       }
 
-      void checkRFCAChangeTConflicts(LINE_LIST *beamline) {
+      /* The RFCA/RFCW that removes time under CHANGE_T in the current do_tracking call (NULL if none);
+         set by checkRFCAChangeTConflicts, used e.g. by WATCH AUTO_REFERENCE. */
+      static ELEMENT_LIST *changeTProducer = NULL;
+      static LINE_LIST *changeTSelectionBeamline = NULL; /* beamline of the last selection (NULL: none yet) */
+      ELEMENT_LIST *getChangeTProducer(void) {
+        return changeTProducer;
+      }
+
+      static void noteIgnoredChangeT(long *nIgnored, char *buffer, size_t size, ELEMENT_LIST *eptr) {
+        /* append NAME#occurrence to a comma-separated list, eliding once the buffer is nearly full */
+        size_t used = strlen(buffer);
+        if (used + 64 < size)
+          snprintf(buffer + used, size - used, "%s%s#%ld", *nIgnored ? ", " : "", eptr->name, eptr->occurence);
+        else if (used + 5 < size && strcmp(buffer + used - 3, "...") != 0)
+          strcat(buffer, ", ...");
+        *nIgnored += 1;
+      }
+
+      void checkRFCAChangeTConflicts(LINE_LIST *beamline, unsigned long flags) {
         /* Elements with absolute-time dependence fall into two groups with respect to
            CHANGE_T=1, which removes close to a revolution period from each particle's time
            coordinate every turn and banks it in the tracking-clock register:
@@ -6855,20 +6989,69 @@ long do_tracking(
         short hasChangeT = 0;
         long nAffected = 0, nTypes = 0, i;
         char *typeName[32];
-        long hasRfmodeWaveform = 0;
+        long hasRfmodeWaveform = 0, nModrfPM = 0, nRamprfWaveform = 0;
+        long nIgnored = 0, nPassed = 0;
+        char ignoredBuffer[1024], passedBuffer[1024];
+        ELEMENT_LIST *firstChangeT = NULL;
+        short skipIgnored;
 
+        /* A do_tracking call that continues the tracking clock of the previous one (&fast_orbit_feedback
+           steps) is the same tracking run, so it keeps that call's choice of CHANGE_T cavity -- and the
+           changeTSuppressed flags recording it -- rather than choosing again from the current FREQ values,
+           which ramps or modulations may have changed (e.g., an earlier CHANGE_T cavity turned on from
+           FREQ=0 would otherwise take over).  The clock holds whole periods of the chosen cavity's rf, and
+           the phase compensation assumes the roles are fixed for the run.  The warnings were issued on
+           the first call, so nothing else needs doing. */
+        if ((flags & CONTINUE_TRACKING_RUN) && changeTSelectionBeamline == beamline)
+          return;
+
+        ignoredBuffer[0] = passedBuffer[0] = 0;
+        /* the tracking loop skips &ignore_elements elements (eptr->ignore==1) except in these modes;
+           an element it skips can't remove time, so it must not take the CHANGE_T role */
+        skipIgnored = !(flags & (TEST_PARTICLES + CLOSED_ORBIT_TRACKING + OPTIMIZING));
         eptr = beamline->elem;
 
         while (eptr) {
           short affected = 0;
           switch (eptr->type) {
+          /* RFCA/RFCW with CHANGE_T=1 produce the clock offset; the others are clock-aware
+             (simple_rfca.c adds the phase of the removed time at their own frequency) */
+          /* Only one of them is honored for the whole tracking call: the first in beamline order that
+             can actually remove time (FREQ!=0, VOLT may be 0, and not skipped via &ignore_elements).
+             Each producer would remove whole periods of its own rf and bank them, so a second one
+             double-books the clock.  EVERY other cavity is flagged (changeTSuppressed) for the whole
+             call -- including ones passed over because FREQ was 0 or they were skipped, since FREQ can
+             change during tracking (modulation, ramps, feedback) and the flag, not the live frequency,
+             must decide.  Suppressed cavities behave as CHANGE_T=0 ones and get the clock compensation. */
           case T_RFCA:
-            if (((RFCA *)(eptr->p_elem))->change_t)
-              hasChangeT = 1;
+          case T_RFCW: {
+            RFCA *rfca = eptr->type == T_RFCA ? (RFCA *)(eptr->p_elem) : &((RFCW *)(eptr->p_elem))->rfca;
+            long changeT = eptr->type == T_RFCA ? rfca->change_t : ((RFCW *)(eptr->p_elem))->change_t;
+            double freq = eptr->type == T_RFCA ? rfca->freq : ((RFCW *)(eptr->p_elem))->freq;
+            rfca->changeTSuppressed = 1;
+            if (changeT) {
+              if (!hasChangeT && freq && !(skipIgnored && eptr->ignore)) {
+                hasChangeT = 1;
+                firstChangeT = eptr;
+                rfca->changeTSuppressed = 0;
+              } else if (freq && !(skipIgnored && eptr->ignore))
+                noteIgnoredChangeT(&nIgnored, ignoredBuffer, sizeof(ignoredBuffer), eptr);
+              else
+                noteIgnoredChangeT(&nPassed, passedBuffer, sizeof(passedBuffer), eptr);
+            }
             break;
-          case T_RFCW:
-            if (((RFCW *)(eptr->p_elem))->change_t)
-              hasChangeT = 1;
+          }
+          case T_MODRF:
+            /* mod_rfca.c is clock-aware for the carrier and modulation timing, but phase modulation
+               makes the frequency vary, so the constant-frequency phase correction is not exact */
+            if (((MODRF *)(eptr->p_elem))->pmMag)
+              nModrfPM += 1;
+            break;
+          case T_RAMPRF:
+            /* ramped_rfca.c: ramp lookups use laboratory time and the fixed-frequency carrier is
+               compensated, but with phase/frequency waveforms the carrier phase is not */
+            if (((RAMPRF *)(eptr->p_elem))->pwaveform || ((RAMPRF *)(eptr->p_elem))->fwaveform)
+              nRamprfWaveform += 1;
             break;
 
           /* --- clock-aware: transparent under CHANGE_T, deliberately not flagged --- */
@@ -6879,7 +7062,6 @@ long do_tracking(
           case T_MKICKER:    /* kicker.c        */
           case T_LRWAKE:     /* lrwake.c        */
           case T_RAMPP:      /* ramp_momentum.c */
-          case T_RAMPRF:     /* ramped_rfca.c   */
           case T_TRFMODE:    /* trfmode.c       */
             break;
           case T_RFMODE:
@@ -6920,6 +7102,30 @@ long do_tracking(
           }
           eptr = eptr->succ;
         }
+        changeTProducer = firstChangeT;
+        changeTSelectionBeamline = beamline;
+        if (firstChangeT && (nIgnored || nPassed)) {
+          char buffer[3072];
+          long used;
+          used = snprintf(buffer, sizeof(buffer), "Only %s#%ld removes time; CHANGE_T is ignored for this tracking run on ",
+                          firstChangeT->name, firstChangeT->occurence);
+          if (nIgnored)
+            used += snprintf(buffer + used, sizeof(buffer) - used, "%ld later cavit%s (%s)", nIgnored,
+                             nIgnored == 1 ? "y" : "ies", ignoredBuffer);
+          if (nPassed)
+            used += snprintf(buffer + used, sizeof(buffer) - used, "%s%ld cavit%s with FREQ=0 or skipped via ignore_elements (%s)",
+                             nIgnored ? " and on " : "", nPassed, nPassed == 1 ? "y" : "ies", passedBuffer);
+          snprintf(buffer + used, sizeof(buffer) - used,
+                   ", which are treated like CHANGE_T=0 cavities (with the clock compensation) even if their FREQ changes.");
+          printWarning("CHANGE_T!=0 on more than one rf cavity: only the first is used", buffer);
+        } else if (!firstChangeT && nPassed) {
+          char buffer[2048];
+          snprintf(buffer, sizeof(buffer),
+                   "CHANGE_T is set on %ld cavit%s (%s), but none has FREQ!=0 and is tracked at the start of tracking, "
+                   "so no time is removed during this tracking run, even if a FREQ becomes nonzero.",
+                   nPassed, nPassed == 1 ? "y" : "ies", passedBuffer);
+          printWarning("CHANGE_T!=0 but no rf cavity can remove time", buffer);
+        }
         if (hasChangeT && nAffected) {
           char buffer[16834];
           long used;
@@ -6942,5 +7148,21 @@ long do_tracking(
                    "the waveform, if the ramp is appreciable.",
                    hasRfmodeWaveform, hasRfmodeWaveform == 1 ? "" : "s", hasRfmodeWaveform == 1 ? "s" : "");
           printWarning("CHANGE_T=1 is not transparent for RFMODE frequency or Q waveforms", buffer);
+        }
+        if (hasChangeT && (nModrfPM || nRamprfWaveform)) {
+          char buffer[16834];
+          long used = 0;
+          if (nModrfPM)
+            used += snprintf(buffer + used, 16384 - used, "%ld MODRF element%s with PM_MAG!=0", nModrfPM,
+                             nModrfPM == 1 ? "" : "s");
+          if (nRamprfWaveform)
+            used += snprintf(buffer + used, 16384 - used, "%s%ld RAMPRF element%s with PHASE_WAVEFORM/FREQ_WAVEFORM",
+                             nModrfPM ? " and " : "", nRamprfWaveform, nRamprfWaveform == 1 ? "" : "s");
+          snprintf(buffer + used, 16384 - used,
+                   " cannot be fully compensated for the time removed by CHANGE_T=1, because %s frequency varies, "
+                   "so the rf phase is wrong unless the frequency stays an exact harmonic of the CHANGE_T cavity.  "
+                   "Drop CHANGE_T=1, or the modulation/ramp.",
+                   (nModrfPM + nRamprfWaveform) == 1 ? "its" : "their");
+          printWarning("CHANGE_T=1 is not transparent for MODRF phase modulation or RAMPRF phase/frequency ramps", buffer);
         }
       }
