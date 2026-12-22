@@ -21,11 +21,12 @@
 char *USAGE = "elegantto inputfile outputfile \n\
  { -EmmaMatlab | -patpet | -patricia | -parmela[=quad_ap(mm),sext_ap(mm),p(MeV/c)]\n\
   -transport[=quad_ap(mm),sext_ap(mm),p(GeV/c)] | -sdds=[p(GeV/c)] | [-xorbit] \n\
-  -cosy=quad_ap(mm),sext_ap(mm),p(MeV/c),order | -mad8 | -sad}\n\
+  -cosy=quad_ap(mm),sext_ap(mm),p(MeV/c),order | -mad8[=p(GeV/c)] | -sad[=p(GeV/c)]}\n\
  [-angle_tolerance=value] [-flip_k_signs] [-magnets=filename]\n\
  [-header=filename] [-ender=filename]\n\n\
 elegantto converts elegant's accelerator lattice format to various other formats.\n\
 N.B.: the units for various quantities are not the same for different options!.\n\
+For -mad8 and -sad, p (default 1 GeV/c) is used to convert strengths given as B/BORE.\n\
 Program by Michael Borland.  (This is Version 8, July 2025.)\n";
 
 #define SET_CONVERT_TO_PATRICIA 0
@@ -197,11 +198,25 @@ int main(int argc, char **argv) {
         if (output_mode)
           bomb("can only convert to one format at a time", USAGE);
         output_mode = MAD8_OUTPUT;
+        if (scanned[i].n_items > 2)
+          bomb("wrong number of values with -mad8 option", USAGE);
+        if (scanned[i].n_items == 2) {
+          if (sscanf(scanned[i].list[1], "%lf", &p_cent) != 1 || p_cent <= 0)
+            bomb("invalid value for -mad8 option", USAGE);
+          p_cent *= 1e9;
+        }
         break;
       case SET_CONVERT_TO_SAD:
         if (output_mode)
           bomb("can only convert to one format at a time", USAGE);
         output_mode = SAD_OUTPUT;
+        if (scanned[i].n_items > 2)
+          bomb("wrong number of values with -sad option", USAGE);
+        if (scanned[i].n_items == 2) {
+          if (sscanf(scanned[i].list[1], "%lf", &p_cent) != 1 || p_cent <= 0)
+            bomb("invalid value for -sad option", USAGE);
+          p_cent *= 1e9;
+        }
         break;
       default:
         bomb("unknown option given", USAGE);
