@@ -132,6 +132,13 @@ thing is to assign errors to \verb|FSE| and \verb|ETILT|.  Note that when
 adding errors to \verb|FSE|, the error is assumed to come from the power
 supply, which means that multipole strengths also change.
 
+To change only the dipole field, use \verb|FSE_DIPOLE|.  It does not affect multipoles given as independent strengths,
+i.e., \verb|K1|--\verb|K8| or \verb|B1|--\verb|B8|.  It does implicitlyn scale the effect of multipoles given by
+\verb|F1|--\verb|F8| and \verb|G1|--\verb|G8|, since these are defined as fractions of the main field at
+\verb|XREFERENCE|.  Similarly, \verb|FSE_QUADRUPOLE| changes only the quadrupole strength given by \verb|K1| or
+\verb|B1|.  The automatic adjustment made with \verb|FSE_CORRECTION| behaves like \verb|FSE_DIPOLE|.  None of these
+parameters scales the steering kicks \verb|XKICK| and \verb|YKICK|.
+
 \input{malign_method_bends}
 
 {\bf Splitting dipoles}
