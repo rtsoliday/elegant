@@ -36,3 +36,8 @@ Using all of the above, the voltage seen by a particle arriving at time $t$ is t
 \begin{equation}
 V = V_e \sin (\omega (t - \bar{t}) + \phi).
 \end{equation}
+
+If another cavity has \verb|CHANGE_T=1|, the rf phase and the modulation are corrected for the time
+it removes from the particle coordinates (see \verb|RFCA|). The phase correction is made at the nominal
+frequency, so it is only approximate with phase modulation (\verb|PMMAG|$\neq 0$), and a warning is given in
+that case.

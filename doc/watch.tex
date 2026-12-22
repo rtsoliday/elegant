@@ -64,4 +64,22 @@ Notes:
 \item This element can adversely affect parallel efficiency. Use of the
   \verb|START_PASS|, \verb|END_PASS|, \verb|INTERVAL|,  and \verb|FLUSH_INTERVAL|
   options can help reduce the impact. Also, particle output is the most expensive, by far.
+\item When an rf cavity has \verb|CHANGE_T=1|, the time coordinates (\verb|t|, \verb|Ct|) are recorded as reduced by
+  the whole rf periods that the cavity has removed. The reference time is reduced by the same amount, so the
+  \verb|dt| column (coordinate mode), the \verb|dCt| column (parameter and centroid modes), and the
+  \verb|PassCentralTime| parameter are the same as without \verb|CHANGE_T|, apart from round-off,
+  and $t = $\verb|PassCentralTime|$ + dt$ still holds. The same applies to \verb|dt| and \verb|PassCentralTime|
+  in \verb|HISTOGRAM| output.
+\item The {\em reference time} is the time an ideal particle would arrive at the watch point on the
+  current pass: one nominal revolution period is added per pass, optionally rounded to a whole number of
+  rf periods of the reference frequency (\verb|REFERENCE_FREQUENCY| or \verb|AUTO_REFERENCE|). It is given as
+  \verb|PassCentralTime| and is subtracted only in the \verb|dt| column (coordinate mode) and the \verb|dCt|
+  column (parameter and centroid modes), which therefore show no secular growth from the revolution time and,
+  with a reference frequency, are measured from the bucket center. The \verb|t|, \verb|Ct|, and \verb|Cs|
+  columns are the particles' own time and path-length coordinates and are not affected by the reference time
+  or frequency; they grow by about one revolution per pass unless an rf cavity has \verb|CHANGE_T=1|.
+\item With \verb|AUTO_REFERENCE=1|, the reference frequency is taken from the cavity that removes time under
+  \verb|CHANGE_T|, if any; otherwise from the active \verb|RFCA| or \verb|RFCW| (nonzero \verb|FREQ| and
+  \verb|VOLT|, not ignored) with the largest voltage, which defines the buckets. If no cavity has voltage, the
+  highest frequency is used, as in earlier versions, with a warning.
 \end{enumerate}

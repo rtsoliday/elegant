@@ -18,8 +18,9 @@ longitudinal space charge impedance per unit length
   Z_{lsc}(k) = \frac{i Z_0}{\pi k r_b^2} \left[ 1 - \frac{kr_b}{\gamma}K_1 \left(\frac{kr_b}{\gamma}\right)\right]
 \end{equation}
 
-N.B.: {\em Do not use \verb|CHANGE_T=1| if you have rf cavities that
-are not at harmonics of one another or if you have other
-time-dependent elements that are not resonant. Also, if you have harmonic
-cavities, only use CHANGE_T on the cavity with the lowest frequency.
-Failure to follow these rules can result in wrong results and crashes.}
+N.B.: {\em If you have harmonic cavities, only use CHANGE_T on the cavity with the lowest frequency.
+If more than one \verb|RFCA| or \verb|RFCW| has \verb|CHANGE_T|$\neq 0$, only the first in the beamline is
+used and it is ignored on the others, as described for \verb|RFCA|.
+Other rf cavities, including ones that are not at harmonics of it, are compensated for the time
+removed, as described for \verb|RFCA|. Some other time-dependent elements are not; elegant warns
+if any of these are present together with \verb|CHANGE_T=1|.}

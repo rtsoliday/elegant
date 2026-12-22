@@ -68,6 +68,12 @@ Multipole errors are specified for the body and edge in the same fashion as for 
 \verb|KQUAD| element.
 The reference is the dipole field by default, but this may be changed using the
 \verb|REFERENCE_ORDER| parameter.
+Error coefficients are the measured ratios of each multipole to the main field of order
+\verb|REFERENCE_ORDER|, including the sign relationship between them. They are applied to the
+element's signed strengths as given in the element definition; for negative \verb|ANGLE|, the
+internal rotation used for tracking is accounted for automatically.
+An optional {\tt referenceOrder} parameter in a multipole file must equal \verb|REFERENCE_ORDER|;
+otherwise, {\tt elegant} exits with an error.
 
 {\bf Radiation effects}
 
