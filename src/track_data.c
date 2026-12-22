@@ -261,7 +261,7 @@ char *entity_text[N_TYPES] = {
   "A time-dependent kicker magnet with optional spatial dependence of the kick and no fringe effects. The waveform is in SDDS format, with time in seconds and amplitude normalized to 1. The optional spatial dependence is also specified as an SDDS file.",
   "A canonical kick sextupole, which differs from the MULT element with ORDER=2 in that it can be used for chromaticity correction.",
   "A kick bending magnet which is NOT canonical, but is better than a 2nd order matrix implementation.  Use CSBEND instead.",
-  "A canonical kick quadrupole.",
+  "A canonical kick quadrupole. Strength is given by K1, or by B and BORE if BORE is nonzero.",
   "An element that allows multiplication of phase-space coordinates of all particles by constants.",
   "An element that reduces the number of particles in the beam by interval-based or random sampling.",
   "A combined horizontal-vertical steering magnet implemented as a matrix, up to 2nd order. For time-dependent kickers, see BUMPER.",
@@ -615,6 +615,7 @@ PARAMETER rfca_param[N_RFCA_PARAMS] = {
   {"T_REFERENCE", "S", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&rfca_example.tReference), NULL, -1.0, 0, "arrival time of reference particle"},
   {"LINEARIZE", "", IS_SHORT, 0, (long)((char *)&rfca_example.linearize), NULL, 0.0, 0, "Linearize phase dependence?"},
   {"LOCK_PHASE", "", IS_SHORT, 0, (long)((char *)&rfca_example.lockPhase), NULL, 0.0, 0, "Lock phase to given value regardless of bunch centroid motion?"},
+  {"PHASE_AT_CENTER", "", IS_SHORT, PARAM_CHANGES_MATRIX, (long)((char *)&rfca_example.phaseAtCenter), NULL, 0.0, 1, "If nonzero (default), PHASE is the phase of the reference particle at the center of the cavity, and the fiducial time (T_REFERENCE) refers to the center; if zero, both refer to the entrance. Affects the matrix and N_KICKS<=0 tracking when BODY_FOCUS_MODEL is not used."},
 };
 
 HMON hmon_example;
@@ -922,8 +923,8 @@ PARAMETER watch_param[N_WATCH_PARAMS] = {
   {"DISABLE", "", IS_SHORT, 0, (long)((char *)&watch_example.disable), NULL, 0.0, 0, "If nonzero, no output will be generated."},
   {"USE_DISCONNECT", "", IS_SHORT, 0, (long)((char *)&watch_example.useDisconnect), NULL, 0.0, 0, "If nonzero, files are disconnected between each write operation. May be useful for parallel operation.  Ignored otherwise."},
   {"INDEX_OFFSET", "", IS_LONG, 0, (long)((char *)&watch_example.indexOffset), NULL, 0.0, 0, "Offset for file indices for sequential file naming."},
-  {"REFERENCE_FREQUENCY", "", IS_DOUBLE, 0, (long)((char *)&watch_example.referenceFrequency), NULL, -1.0, -1, "If non-zero, the indicated frequency is used to define the bucket center for purposes of computing time offsets."},
-  {"AUTO_REFERENCE", "", IS_SHORT, 0, (long)((char *)&watch_example.autoReference), NULL, 0.0, 0, "If nonzero, uses the highest-frequency RFCA or RFCW element to determien the reference frequency."},
+  {"REFERENCE_FREQUENCY", "", IS_DOUBLE, 0, (long)((char *)&watch_example.referenceFrequency), NULL, -1.0, -1, "If positive, the per-pass reference time is rounded to a whole number of periods at this frequency, so that dt and dCt are measured from the bucket center. Does not affect t, Ct, or Cs."},
+  {"AUTO_REFERENCE", "", IS_SHORT, 0, (long)((char *)&watch_example.autoReference), NULL, 0.0, 0, "If nonzero, sets REFERENCE_FREQUENCY to that of the RFCA/RFCW with CHANGE_T in effect or, if none, of the active RFCA/RFCW (FREQ>0, VOLT!=0, not ignored) with the largest voltage; if no cavity has voltage, the highest FREQ is used, with a warning. Like REFERENCE_FREQUENCY, affects only dt, dCt, and PassCentralTime."},
   {"BUNCH_SERIES", "", IS_SHORT, 0, (long)((char *)&watch_example.bunchSeries), NULL, 0.0, 0, "If nonzero, successive instances of the same WATCH element are assigned to successive bunches. Overrides START_PID and END_PID values."},
 };
 
@@ -1250,11 +1251,11 @@ KQUAD kquad_example;
 /* kick quadrupole physical parameters */
 PARAMETER kquad_param[N_KQUAD_PARAMS] = {
   {"L", "M", IS_DOUBLE, PARAM_CHANGES_MATRIX | PARAM_DIVISION_RELATED, (long)((char *)&kquad_example.length), NULL, 0.0, 0, "length"},
-  {"K1", "1/M$a2$n", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&kquad_example.k1), NULL, 0.0, 0, "geometric strength"},
+  {"K1", "1/M$a2$n", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&kquad_example.k1), NULL, 0.0, 0, "geometric strength (ignored if BORE is nonzero)"},
   {"TILT", "RAD", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&kquad_example.tilt), NULL, 0.0, 0, "rotation about longitudinal axis"},
   {"PITCH", "RAD", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&kquad_example.pitch), NULL, 0.0, 0, "rotation about horizontal axis. Ignored if MALIGN_METHOD=0"},
   {"YAW", "RAD", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&kquad_example.yaw), NULL, 0.0, 0, "rotation about vertical axis. Ignored if MALIGN_METHOD=0."},
-  {"BORE", "M", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&kquad_example.bore), NULL, 0.0, 0, "bore radius"},
+  {"BORE", "M", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&kquad_example.bore), NULL, 0.0, 0, "bore radius. If nonzero, strength is set by B and K1 is ignored"},
   {"B", "T", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&kquad_example.B), NULL, 0.0, 0, "pole tip field (used if bore nonzero)"},
   {"DX", "M", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&kquad_example.dx), NULL, 0.0, 0, "misalignment"},
   {"DY", "M", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&kquad_example.dy), NULL, 0.0, 0, "misalignment"},
@@ -2057,7 +2058,7 @@ PARAMETER csrcsbend_param[N_CSRCSBEND_PARAMS] = {
   {"INTEGRATION_ORDER", "", IS_SHORT, 0, (long)((char *)&csrcsbend_example.integration_order), NULL, 0.0, 4, "integration order (2, 4, or 6)"},
   {"BINS", "", IS_LONG, 0, (long)((char *)&csrcsbend_example.bins), NULL, 0.0, 0, "number of bins for CSR wake"},
   {"BIN_SIZE", "", IS_DOUBLE, 0, (long)((char *)&csrcsbend_example.binSize), NULL, 0.0, 0, "size of bins for CSR wake (overrides BINS parameter)"},
-  {"BIN_ONCE", "", IS_SHORT, 0, (long)((char *)&csrcsbend_example.binOnce), NULL, 0.0, 0, "bin only at the start of the dipole?"},
+  {"BIN_ONCE", "", IS_SHORT, 0, (long)((char *)&csrcsbend_example.binOnce), NULL, 0.0, 0, "bin only at the start of the dipole? If nonzero, following CSRDRIFT elements apply CSR only with USE_STUPAKOV=1."},
   {"BIN_RANGE_FACTOR", "", IS_DOUBLE, 0, (long)((char *)&csrcsbend_example.binRangeFactor), NULL, 1.2, 0, "Factor by which to increase the range of histogram compared to total bunch length.  Large value eliminates binning problems in CSRDRIFTs."},
   {"SG_HALFWIDTH", "", IS_SHORT, 0, (long)((char *)&csrcsbend_example.SGHalfWidth), NULL, 0.0, 0, "Savitzky-Golay filter half-width for smoothing current histogram.  If less than 1, no SG smoothing is performed."},
   {"SG_ORDER", "", IS_SHORT, 0, (long)((char *)&csrcsbend_example.SGOrder), NULL, 0.0, 1, "Savitzky-Golay filter order for smoothing current histogram"},
@@ -2759,6 +2760,7 @@ PARAMETER rfcw_param[N_RFCW_PARAMS] = {
   {"LSC_HIGH_FREQUENCY_CUTOFF1", "", IS_DOUBLE, 0, (long)((char *)&rfcw_example.LSCHighFrequencyCutoff1), NULL, -1.0, 0, "Spatial frequency at which smoothing filter is 0 for LSC.  If not given, defaults to HIGH_FREQUENCY_CUTOFF0."},
   {"LSC_RADIUS_FACTOR", "", IS_DOUBLE, 0, (long)((char *)&rfcw_example.LSCRadiusFactor), NULL, 1.7, 0, "LSC radius is (Sx+Sy)/2*RADIUS_FACTOR"},
   {"WAKES_AT_END", "", IS_LONG, 0, (long)((char *)&rfcw_example.wakesAtEnd), NULL, 0.0, 0, "Do wake kicks at end of segment (for backward compatibility)?"},
+  {"PHASE_AT_CENTER", "", IS_SHORT, PARAM_CHANGES_MATRIX, (long)((char *)&rfcw_example.phaseAtCenter), NULL, 0.0, 1, "If nonzero (default), PHASE is the phase of the reference particle at the center of the cavity, and the fiducial time (T_REFERENCE) refers to the center; if zero, both refer to the entrance. Affects the matrix and N_KICKS<=0 tracking when BODY_FOCUS_MODEL is not used."},
 };
 
 REMCOR remcor_example;
@@ -3440,7 +3442,7 @@ PARAMETER ukickmap_param[N_UKICKMAP_PARAMS] = {
   {"DZ", "M", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&ukickmap_example.dz), NULL, 0.0, 0, "misalignment"},
   {"FIELD_FACTOR", "", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&ukickmap_example.fieldFactor), NULL, 1.0, 0, "Factor by which to multiply the magnetic fields."},
   {"XY_FACTOR", "", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&ukickmap_example.xyFactor), NULL, 1.0, 0, "Factor by which to multiply the x and y values in the input file."},
-  {"YAW", "", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&ukickmap_example.yaw), NULL, 0.0, 0, "Yaw angle of the device. Meaningful only if N_KICKS is not 1."},
+  {"YAW", "", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&ukickmap_example.yaw), NULL, 0.0, 0, "Yaw angle of the device. With N_KICKS=1, only shifts the device by the offset of its center; use more kicks to represent the yaw."},
   {"INPUT_FILE", " ", IS_STRING, 0, (long)((char *)&ukickmap_example.inputFile), NULL, 0.0, 0, "Name of SDDS file with undulator kickmap data."},
   {"N_KICKS", "", IS_LONG, PARAM_CHANGES_MATRIX, (long)((char *)&ukickmap_example.nKicks), NULL, 0.0, 1, "Number of kicks into which to split the element."},
   {"PERIODS", "", IS_LONG, 0, (long)((char *)&ukickmap_example.periods), NULL, 0.0, 0, "Number of periods (for radiation integral computations only)."},
@@ -3463,7 +3465,7 @@ PARAMETER kickmap_param[N_KICKMAP_PARAMS] = {
   {"DZ", "M", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&kickmap_example.dz), NULL, 0.0, 0, "misalignment"},
   {"FACTOR", "", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&kickmap_example.factor), NULL, 1.0, 0, "Factor by which to multiply the kicks."},
   {"XY_FACTOR", "", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&kickmap_example.xyFactor), NULL, 1.0, 0, "Factor by which to multiply the x and y values in the input file."},
-  {"YAW", "", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&kickmap_example.yaw), NULL, 0.0, 0, "Yaw angle of the device. Meaningful only if N_KICKS is not 1."},
+  {"YAW", "", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&kickmap_example.yaw), NULL, 0.0, 0, "Yaw angle of the device. With N_KICKS=1, only shifts the device by the offset of its center; use more kicks to represent the yaw."},
   {"INPUT_FILE", " ", IS_STRING, 0, (long)((char *)&kickmap_example.inputFile), NULL, 0.0, 0, "Name of SDDS file with undulator kickmap data."},
   {"N_KICKS", "", IS_LONG, PARAM_CHANGES_MATRIX, (long)((char *)&kickmap_example.nKicks), NULL, 0.0, 1, "Number of kicks into which to split the element."},
   {"SYNCH_RAD", "", IS_SHORT, 0, (long)((char *)&kickmap_example.synchRad), NULL, 0.0, 0, "include classical, single-particle synchrotron radiation?"},
@@ -3836,7 +3838,7 @@ PARAMETER ccbend_param[N_CCBEND_PARAMS] = {
   {"RANDOM_MULTIPOLES", "", IS_STRING, 0, (long)((char *)&ccbend_example.random_multipoles), NULL, 0.0, 0, "input file for random multipoles"},
   {"SYSTEMATIC_MULTIPOLE_FACTOR", "", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&ccbend_example.systematicMultipoleFactor), NULL, 1.0, 0, "Factor by which to multiply systematic and edge multipoles"},
   {"RANDOM_MULTIPOLE_FACTOR", "", IS_DOUBLE, PARAM_CHANGES_MATRIX, (long)((char *)&ccbend_example.randomMultipoleFactor), NULL, 1.0, 0, "Factor by which to multiply random multipoles"},
-  {"REFERENCE_ORDER", "", IS_SHORT, 0, (long)((char *)&ccbend_example.referenceOrder), NULL, 0.0, 0, "Reference order for multipole errors. Overridden by value in multipole files, if those are given."},
+  {"REFERENCE_ORDER", "", IS_SHORT, 0, (long)((char *)&ccbend_example.referenceOrder), NULL, 0.0, 0, "Reference order for all body and edge multipole errors (0=dipole, 1=quadrupole, 2=sextupole). If a multipole file specifies referenceOrder, it must equal REFERENCE_ORDER."},
   {"MIN_NORMAL_ORDER", "", IS_SHORT, 0, (long)((char *)&ccbend_example.minMultipoleOrder[0]), NULL, 0.0, -1, "If nonnegative, minimum order of systematic and random normal multipoles to use from data files."},
   {"MIN_SKEW_ORDER", "", IS_SHORT, 0, (long)((char *)&ccbend_example.minMultipoleOrder[1]), NULL, 0.0, -1, "If nonnegative, minimum order of systematic and random skew multipoles to use from data files."},
   {"MAX_NORMAL_ORDER", "", IS_SHORT, 0, (long)((char *)&ccbend_example.maxMultipoleOrder[0]), NULL, 0.0, -1, "If nonnegative, maximum order of systematic and random normal multipoles to use from data files."},
@@ -4426,3 +4428,112 @@ char *chamberShapeChoice[N_CHAMBER_SHAPES] = {
   "sup.ellip.",
   "?",
 };
+
+/* KQUAD geometric gradient K1 (1/m^2) at reference momentum Pref (beta*gamma), excluding FSE.
+ * If BORE is nonzero, B/BORE takes precedence and the stored K1 is ignored.  Use this rather than
+ * reading kquad->k1 directly, which holds only the user's K1 value. */
+double kquadK1(KQUAD *kquad, double Pref) {
+  if (kquad->bore)
+    /* K1 = B'/(B.rho) = B(a)/a / (B.rho) */
+    return kquad->B / kquad->bore * (particleCharge / (particleMass * c_mks * Pref));
+  return kquad->k1;
+}
+
+/* Integrated strengths of a QUAD, KQUAD, SEXT, KSEXT, OCT, KOCT, KQUSE, or MULT (orders 1-3) element at
+ * reference momentum Pref (beta*gamma), as tracking and the element matrices apply them: BORE takes
+ * precedence where the element has it, FSE (FSE1/FSE2 for KQUSE, FACTOR for MULT) is included and scales
+ * only the components it scales in tracking, and the field region is LEFFECTIVE for QUAD/KQUAD when
+ * positive.  For use by auxiliary calculations (coupling, driving terms, radiation integrals) so that
+ * they agree with tracking.  Returns 1 for these types, else 0 with all outputs zero. */
+long multipoleStrengths(ELEMENT_LIST *elem, double Pref, MULTIPOLE_STRENGTHS *ms) {
+  double iBrho = particleCharge / (particleMass * c_mks * Pref); /* 1/(B.rho) */
+  memset(ms, 0, sizeof(*ms));
+  if (!elem || !elem->p_elem)
+    return 0;
+  switch (elem->type) {
+  case T_QUAD: {
+    QUAD *quad = (QUAD *)elem->p_elem;
+    ms->fieldLength = quad->lEffective > 0 ? quad->lEffective : quad->length;
+    ms->K1L = quad->k1 * (1 + quad->fse) * ms->fieldLength;
+    ms->tilt = quad->tilt;
+    return 1;
+  }
+  case T_KQUAD: {
+    KQUAD *kquad = (KQUAD *)elem->p_elem;
+    ms->fieldLength = kquad->lEffective > 0 ? kquad->lEffective : kquad->length;
+    ms->K1L = kquadK1(kquad, Pref) * (1 + kquad->fse) * ms->fieldLength;
+    ms->tilt = kquad->tilt;
+    return 1;
+  }
+  case T_SEXT: {
+    /* sextupole_matrix() scales K1, J1, and K2 by 1+FSE */
+    SEXT *sext = (SEXT *)elem->p_elem;
+    ms->fieldLength = sext->length;
+    ms->K1L = sext->k1 * (1 + sext->fse) * sext->length;
+    ms->J1L = sext->j1 * (1 + sext->fse) * sext->length;
+    ms->K2L = sext->k2 * (1 + sext->fse) * sext->length;
+    ms->tilt = sext->tilt;
+    return 1;
+  }
+  case T_KSEXT: {
+    /* multipole_tracking2() scales only K2 by 1+FSE */
+    KSEXT *ksext = (KSEXT *)elem->p_elem;
+    ms->fieldLength = ksext->length;
+    ms->K2L = (ksext->bore ? 2 * ksext->B / sqr(ksext->bore) * iBrho : ksext->k2) * (1 + ksext->fse) * ksext->length;
+    ms->K1L = ksext->k1 * ksext->length;
+    ms->J1L = ksext->j1 * ksext->length;
+    ms->tilt = ksext->tilt;
+    return 1;
+  }
+  case T_OCT: {
+    OCTU *oct = (OCTU *)elem->p_elem;
+    ms->fieldLength = oct->length;
+    ms->K3L = oct->k3 * (1 + oct->fse) * oct->length;
+    ms->tilt = oct->tilt;
+    return 1;
+  }
+  case T_KOCT: {
+    KOCT *koct = (KOCT *)elem->p_elem;
+    ms->fieldLength = koct->length;
+    ms->K3L = (koct->bore ? 6 * koct->B / ipow3(koct->bore) * iBrho : koct->k3) * (1 + koct->fse) * koct->length;
+    ms->tilt = koct->tilt;
+    return 1;
+  }
+  case T_KQUSE: {
+    KQUSE *kquse = (KQUSE *)elem->p_elem;
+    ms->fieldLength = kquse->length;
+    ms->K1L = kquse->k1 * (1 + kquse->fse1) * kquse->length;
+    ms->K2L = kquse->k2 * (1 + kquse->fse2) * kquse->length;
+    ms->tilt = kquse->tilt;
+    return 1;
+  }
+  case T_MULT: {
+    MULT *mult = (MULT *)elem->p_elem;
+    double KnL;
+    /* as mult_matrix(): BTIPL/BORE takes precedence, and FACTOR scales the strength */
+    if (mult->bore)
+      KnL = dfactorial(mult->order) * mult->BTipL * iBrho / ipow(mult->bore, mult->order);
+    else
+      KnL = mult->KnL;
+    KnL *= mult->factor;
+    ms->fieldLength = mult->length;
+    ms->tilt = mult->tilt;
+    switch (mult->order) {
+    case 1:
+      ms->K1L = KnL;
+      break;
+    case 2:
+      ms->K2L = KnL;
+      break;
+    case 3:
+      ms->K3L = KnL;
+      break;
+    default:
+      break;
+    }
+    return 1;
+  }
+  default:
+    return 0;
+  }
+}
