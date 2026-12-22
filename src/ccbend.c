@@ -206,24 +206,26 @@ void setupCcbendErrorMultipoles(CCBEND *ccbend, ELEMENT_LIST *eptr, double refer
                                      &(ccbend->randomMultipoleData), ccbend->randomMultipoleFactor,
                                      NULL, 0.0,
                                      referenceKnL,
-                                     ccbend->referenceOrder, 0,
+                                     ccbend->referenceOrder, 1,
                                      ccbend->minMultipoleOrder, ccbend->maxMultipoleOrder);
     if (angleSign < 0) {
       long i;
-      for (i = 0; i < ccbend->systematicMultipoleData.orders; i++) {
-        if (ccbend->totalMultipoleData.order[i] % 2) {
+      /* referenceKnL is already rotated; order n needs the additional factor (-1)^(n+REFERENCE_ORDER). */
+      const int referenceParity = ccbend->referenceOrder % 2;
+      for (i = 0; i < ccbend->totalMultipoleData.orders; i++) {
+        if (ccbend->totalMultipoleData.order[i] % 2 != referenceParity) {
           ccbend->totalMultipoleData.KnL[i] *= -1;
           ccbend->totalMultipoleData.JnL[i] *= -1;
         }
       }
       for (i = 0; i < ccbend->edge1MultipoleData.orders; i++) {
-        if (ccbend->totalMultipoleData.order[i] % 2) {
+        if (ccbend->edge1MultipoleData.order[i] % 2 != referenceParity) {
           ccbend->edge1MultipoleData.KnL[i] *= -1;
           ccbend->edge1MultipoleData.JnL[i] *= -1;
         }
       }
       for (i = 0; i < ccbend->edge2MultipoleData.orders; i++) {
-        if (ccbend->totalMultipoleData.order[i] % 2) {
+        if (ccbend->edge2MultipoleData.order[i] % 2 != referenceParity) {
           ccbend->edge2MultipoleData.KnL[i] *= -1;
           ccbend->edge2MultipoleData.JnL[i] *= -1;
         }
@@ -1252,7 +1254,10 @@ int integrate_kick_KnL(double *restrict coord, /* coordinates of the particle */
         double *spin = coord + spinCoordOffset;
         double ds_substep = (drift / n_parts) * kickFrac[step];
         if (ds_substep != 0) {
-          double brho_signed = -particleMass * c_mks * Po / particleCharge;
+          /* Electron-equivalent rigidity, matching the charge -particleCharge*particleRelSign given to
+           * updateSpinQuaternionLocalFS(); the strength parameters are geometric.  Formerly particleRelSign
+           * was missing, which reversed the precession for positive particles. */
+          double brho_signed = -particleMass * c_mks * Po / particleCharge * particleRelSign;
           double scale = brho_signed / ds_substep;
           double Bx_T = +delta_qy * scale;
           double By_T = -delta_qx * scale;
@@ -1463,8 +1468,10 @@ void switchRbendPlane(double **particle, int64_t n_part, double alpha, double po
     s = coord[0] * tan_alpha / (1 - coord[1] * tan_alpha);
     coord[0] = (coord[0] + coord[1] * s) / cos_alpha;
     coord[2] = (coord[2] + coord[3] * s);
-    coord[4] += s;
+    /* s is the axial (old-z) distance to the new plane; the path along the straight flight is s*d,
+       with d from the slopes before they are rotated */
     d = sqrt(1 + sqr(coord[1]) + sqr(coord[3]));
+    coord[4] += s * d;
     qx0 = coord[1] * (1 + coord[5]) / d;
     qy0 = coord[3] * (1 + coord[5]) / d;
     qz0 = (1 + coord[5]) / d;
