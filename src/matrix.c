@@ -189,10 +189,10 @@ void null_matrices(VMATRIX *M, unsigned long flags) {
   set_matrix_pointers(&C, &R, &T, &Q, M);
 
   if (M->order == 3 && !(flags & EXCLUDE_Q) && Q)
-    memset(***Q, 0, 336);
+    memset(***Q, 0, sizeof(double) * 336); /* Q data is one contiguous block of 336 doubles */
 
   if (M->order >= 2 && !(flags & EXCLUDE_T) && T)
-    memset(**T, 0, 126);
+    memset(**T, 0, sizeof(double) * 126); /* T data is one contiguous block of 126 doubles */
 
   if (M->order >= 1 && !(flags & EXCLUDE_R) && R)
     for (i = 0; i < 6; i++)
