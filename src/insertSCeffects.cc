@@ -13,7 +13,11 @@
 #    include "mpe.h" /* Defines the MPE library */
 #  endif
 #endif
+#include <cfloat>
+#include <climits>
+#include <cmath>
 #include <complex>
+#include <limits>
 #include "mdb.h"
 #include "track.h"
 #include "match_string.h"
@@ -43,6 +47,7 @@ static double **scmultHostParticles(double **part0, long np0, long idSlotsPerBun
 #endif
 
 typedef struct {
+  double rawSigma[3]; /* whole-bunch sizes at the SCMULT kick before filtering; dmux/dmuy are integrated with these */
   double dmux, dmuy;
   double center[3];
   double sigma[3];
@@ -53,6 +58,7 @@ typedef struct {
  * across such elements.
  */
 typedef struct {
+  double beta0;                 /* reference speed in units of c for time slices */
   long verbosity;
   long horizontal, vertical, longitudinal, uniform;
   long nonlinear, sliceThreshold, sliceInterpolation;
@@ -63,13 +69,38 @@ typedef struct {
   double length;
   long nBunches;
   BUNCH_DATA *bunchData;
+  long haveStartTwiss;          /* nonzero if startTwiss holds the Twiss parameters at the beamline entrance */
+  TWISS startTwiss;
 } SPACE_CHARGE;
 
 static short firstCall = 1;
 static SPACE_CHARGE sc;
 
+static unsigned long historyGeneration = 1;
+
+extern "C" void resetSCMULTHistory(void) {
+  if (++historyGeneration == 0)
+    bombElegant("SCMULT history generation overflow.", NULL);
+}
+
+/* Twiss parameters at the entrance of the beamline, used by accumulateSCMULT() as the entrance values
+ * of the first element, which has no predecessor (set by do_tracking() before initializeSCMULT()) */
+extern "C" void setSCMULTStartTwiss(TWISS *twiss0) {
+  if ((sc.haveStartTwiss = (twiss0 != NULL)))
+    sc.startTwiss = *twiss0;
+}
+
 void linearSCKick(double *coord, ELEMENT_LIST *eptr, double *centroid, double *sigma, double charge, long iBunch);
 int nonlinearSCKick(double *coord, ELEMENT_LIST *eptr, double *centroid, double *sigma, double *kick, double charge, long iBunch);
+
+static double linearSliceScale(const double *bunch, const double *slice, int plane);
+
+/* Called only for an unsliced kick with averaging active: rescales the strength, integrated with the
+ * unfiltered sizes in rawSigma, to the filtered sizes in sigma.  The kick consumes and resets it. */
+static void scaleUnslicedStrength(BUNCH_DATA *bunch) {
+  bunch->dmux *= linearSliceScale(bunch->rawSigma, bunch->sigma, 0);
+  bunch->dmuy *= linearSliceScale(bunch->rawSigma, bunch->sigma, 1);
+}
 
 static void applySCKick(double *coord, ELEMENT_LIST *eptr,
                         double *centroid, double *sigma,
@@ -82,8 +113,10 @@ static void applySCKick(double *coord, ELEMENT_LIST *eptr,
       linearSCKick(coord, eptr, centroid, sigma, charge, iBunch);
       return;
     }
-    coord[1] += kick[0];
-    coord[3] += kick[1];
+    if (sc.horizontal)
+      coord[1] += kick[0];
+    if (sc.vertical)
+      coord[3] += kick[1];
   }
 }
 
@@ -150,6 +183,7 @@ void setupSCEffect(NAMELIST_TEXT *nltext, RUN *run, LINE_LIST *beamline) {
   sc.sliceDuration = slice_duration;
   sc.sliceThreshold = slice_threshold;
   sc.sliceInterpolation = slice_interpolation;
+  resetSCMULTHistory();
   sc.bunchData = NULL;
   sc.nBunches = 0;
   firstCall = 0;
@@ -206,15 +240,23 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
         gpu_scmult_kick_supported(sc.nonlinear, sc.bunchData[0].sigma,
                                   sc.horizontal, sc.vertical,
                                   eptr->twiss->betax, eptr->twiss->betay)) {
+      SCMULT *scmult = (SCMULT *)eptr->p_elem;
       totalCharge = np0 * charge->macroParticleCharge;
-      if (!(iPass == 0 || sc.averagingFactor == 1)) {
+      for (int j = 0; j < 3; j++)
+        sc.bunchData[0].rawSigma[j] = sc.bunchData[0].sigma[j];
+      if (np0 && scmult->lastSigmaGeneration == historyGeneration && !(iPass == 0 || sc.averagingFactor == 1)) {
         for (int j = 0; j < 3; j++)
           sc.bunchData[0].sigma[j] =
-            (1 - sc.averagingFactor) * ((SCMULT *)eptr->p_elem)->lastSigma[j] +
+            (1 - sc.averagingFactor) * scmult->lastSigma[j] +
             sc.averagingFactor * sc.bunchData[0].sigma[j];
+        /* the kick uses the filtered sizes: rescale the strength, integrated with the unfiltered sizes */
+        scaleUnslicedStrength(&sc.bunchData[0]);
       }
-      for (int j = 0; j < 3; j++)
-        ((SCMULT *)eptr->p_elem)->lastSigma[j] = sc.bunchData[0].sigma[j];
+      if (np0) {
+        for (int j = 0; j < 3; j++)
+          scmult->lastSigma[j] = sc.bunchData[0].sigma[j];
+        scmult->lastSigmaGeneration = historyGeneration;
+      }
       if (sc.nonlinear)
         gpu_track_through_scmult_nonlinear(np0, totalCharge, sc.c1,
                                            sc.horizontal, sc.vertical,
@@ -247,6 +289,9 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
                     "trackThroughSCMULT nonlinear resident" :
                     "trackThroughSCMULT linear resident");
 #  endif
+      /* the strength integration in accumulateSCMULT() resumes from the unfiltered sizes */
+      for (int j = 0; j < 3; j++)
+        sc.bunchData[0].sigma[j] = sc.bunchData[0].rawSigma[j];
       sc.bunchData[0].dmux = sc.bunchData[0].dmuy = 0.0;
       return;
     }
@@ -272,7 +317,7 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
       printf("%ld buckets\n", nBuckets);
       fflush(stdout);
       for (iBucket = 0; iBucket < nBuckets; iBucket++) {
-        printf("bucket %ld: %" PRId64 " particles\n", iBucket, npBucket[iBucket]);
+        printf("bucket %ld: %" PRId64 " particles\n", iBucket, npBucket ? npBucket[iBucket] : (int64_t)0);
         fflush(stdout);
       }
     }
@@ -285,12 +330,21 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
       bombElegant("Bucket data not allocated for SCMULT (2). This is a bug!", NULL);
       
     for (iBucket = 0; iBucket < nBuckets; iBucket++) {
+      int haveParticles;
       if (nBuckets == 1) {
         time = time0;
         part = part0;
         np = np0;
         pbin = (long*)trealloc(pbin, sizeof(*pbin) * (max_np = np));
       } else {
+#if USE_MPI
+        /* With a distributed beam a worker with none of this bucket's particles does not skip it: it makes
+         * the same collective calls below with np=0.  A bucket empty on all workers is skipped by all of
+         * them alike after the global count below. */
+        if (isSlave && distributedBeam)
+          np = npBucket ? npBucket[iBucket] : 0;
+        else
+#endif
         if ((np = npBucket[iBucket]) == 0)
           continue;
 #ifdef DEBUG
@@ -301,7 +355,7 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
           if (part)
             free_czarray_2d((void **)part, max_np, totalPropertiesPerParticle);
           part = (double **)czarray_2d(sizeof(double), np, totalPropertiesPerParticle);
-          time = (double *)tmalloc(sizeof(*time) * np);
+          time = (double *)trealloc(time, sizeof(*time) * np);
           pbin = (long *)trealloc(pbin, sizeof(*pbin) * np);
           max_np = np;
         }
@@ -313,23 +367,34 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
       }
 	
       tmax = -(tmin = DBL_MAX);
-      find_min_max(&tmin, &tmax, time, np);
+#if USE_MPI
+      /* a distributed worker with none of this bucket's particles keeps the sentinels (time may be NULL);
+       * find_global_min_max() ignores its values */
+      if (!(isSlave && distributedBeam) || np)
+#endif
+        find_min_max(&tmin, &tmax, time, np);
 #ifdef DEBUG
       printf("SCMULT: tmin=%21.15le, tmax=%21.15le, np=%" PRId64 "\n", tmin, tmax, np);
       fflush(stdout);
 #endif
+      haveParticles = np != 0;
 #if USE_MPI
       totalCharge = 0;
       if (isSlave && distributedBeam) {
 	int64_t np_total;
 	find_global_min_max(&tmin, &tmax, np, workers);
 	MPI_Allreduce(&np, &np_total, 1, MPI_INT64_T, MPI_SUM, workers);
+	haveParticles = np_total != 0;
+	/* a bucket of a multibunch beam empty on all workers is skipped by all of them alike, as serial does */
+	if (!np_total && nBuckets != 1)
+	  continue;
 	totalCharge = np_total*charge->macroParticleCharge;
 #ifdef DEBUG
 	printf("SCMULT: global tmin=%21.15le, tmax=%21.15le, np=%" PRId64 ", Q=%le C\n", tmin, tmax, np_total, totalCharge);
 	fflush(stdout);
 #endif
-      }
+      } else
+        totalCharge = np*charge->macroParticleCharge;
 #else
       totalCharge = np*charge->macroParticleCharge;
 #ifdef DEBUG
@@ -345,14 +410,44 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
       printf("SCMULT: sigmax, y, z = %le, %le, %le; %" PRId64 " particles, %le C\n", sc.bunchData[iBucket].sigma[0], sc.bunchData[iBucket].sigma[1], sc.bunchData[iBucket].sigma[2], np, totalCharge);
       fflush(stdout);
 #endif
-      if (!(iPass == 0 || sc.averagingFactor == 1)) {
-	/* average over turns if requested */
+      {
+	/* Values from the last pass for averaging.  With several bunches, each bunch uses its own values. */
+	SCMULT *scmult = (SCMULT *)eptr->p_elem;
+	double *lastSigma = scmult->lastSigma;
+	unsigned long *generation = &scmult->lastSigmaGeneration;
+	if (nBuckets != 1) {
+	  if (scmult->lastSigmaBunches != nBuckets) {
+	    if (scmult->lastSigmaBunch)
+	      free(scmult->lastSigmaBunch);
+	    scmult->lastSigmaBunch = (SCMULT_BUNCH_HISTORY *)calloc(nBuckets, sizeof(*scmult->lastSigmaBunch));
+	    if (!scmult->lastSigmaBunch)
+	      bombElegant("Unable to allocate bunch history for SCMULT.", NULL);
+	    scmult->lastSigmaBunches = nBuckets;
+	  }
+	  lastSigma = scmult->lastSigmaBunch[iBucket].sigma;
+	  generation = &scmult->lastSigmaBunch[iBucket].generation;
+	}
 	for (int j=0; j<3; j++)
-	  sc.bunchData[iBucket].sigma[j] = (1 - sc.averagingFactor) * ((SCMULT *)eptr->p_elem)->lastSigma[j] + sc.averagingFactor * sc.bunchData[iBucket].sigma[j];
+	  sc.bunchData[iBucket].rawSigma[j] = sc.bunchData[iBucket].sigma[j];
+	if (haveParticles && *generation == historyGeneration && !(iPass == 0 || sc.averagingFactor == 1)) {
+	  /* average over turns if requested */
+	  for (int j=0; j<3; j++)
+	    sc.bunchData[iBucket].sigma[j] = (1 - sc.averagingFactor) * lastSigma[j] + sc.averagingFactor * sc.bunchData[iBucket].sigma[j];
+	  /* unsliced kicks use the filtered sizes: rescale the strength, integrated with the unfiltered sizes */
+	  if (sc.sliceDuration<=0)
+	    scaleUnslicedStrength(&sc.bunchData[iBucket]);
+	}
+	/* Save values in case we need them for future averaging */
+	if (haveParticles) {
+	  for (int j=0; j<3; j++)
+	    lastSigma[j] = sc.bunchData[iBucket].sigma[j];
+	  *generation = historyGeneration;
+	}
       }
-	      /* Save values in case we need them for future averaging */
-	      for (int j=0; j<3; j++)
-		((SCMULT *)eptr->p_elem)->lastSigma[j] = sc.bunchData[iBucket].sigma[j];
+      /* the kicks below divide by the beta functions at this SCMULT element */
+      if (!eptr->twiss && np && (sc.nonlinear || sc.horizontal || sc.vertical))
+        bombElegantVA((char*)"Twiss parameters are not available at %s#%ld for SCMULT. Twiss parameters must be calculated for every element tracked with space charge.\n",
+                      eptr->name, eptr->occurence);
 #ifdef HAVE_GPU
 	      scmultOnGpu = 0;
 	      if ((gpu_scmult_linear_supported(np, nBuckets, sc.nonlinear,
@@ -361,6 +456,7 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
 	           gpu_scmult_nonlinear_supported(np, nBuckets, sc.nonlinear,
 	                                          sc.sliceDuration, sc.horizontal,
 	                                          sc.vertical)) &&
+	          eptr->twiss &&
 	          gpu_scmult_kick_supported(sc.nonlinear, sc.bunchData[iBucket].sigma,
 	                                    sc.horizontal, sc.vertical,
 	                                    eptr->twiss->betax, eptr->twiss->betay)) {
@@ -420,22 +516,45 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
 		  double *QTime, *xyCentroidTime[2], *xySizeTime[2];
 		  tmin -= sc.sliceDuration/2;
 		  tmax += sc.sliceDuration/2;
-		  if ((nSlices = (tmax-tmin)/sc.sliceDuration+1)<=0)
-		    bombElegantVA((char*)"Error in trackThroughSCMULT: number of slices is %ld, t:[%le, %le], dt=%le\n",
+		  double nSlicesDouble = (tmax-tmin)/sc.sliceDuration+1;
+		  if (!(nSlicesDouble >= 1.0 && nSlicesDouble < std::ldexp(1.0, std::numeric_limits<long>::digits)))
+		    bombElegantVA((char*)"Error in trackThroughSCMULT: invalid number of slices (%le), t:[%le, %le], dt=%le\n",
+				  nSlicesDouble, tmin, tmax, sc.sliceDuration);
+		  nSlices = (long)nSlicesDouble;
+		  if ((unsigned long)nSlices > (std::numeric_limits<size_t>::max)() / sizeof(*QTime))
+		    bombElegantVA((char*)"Error in trackThroughSCMULT: slice array size too large for %ld slices, t:[%le, %le], dt=%le\n",
 				  nSlices, tmin, tmax, sc.sliceDuration);
+#if USE_MPI
+		  if (isSlave && distributedBeam && nSlices > INT_MAX)
+		    bombElegantVA((char*)"Error in trackThroughSCMULT: number of slices (%ld) exceeds MPI count limit, t:[%le, %le], dt=%le\n",
+				  nSlices, tmin, tmax, sc.sliceDuration);
+#endif
 		  QTime = (double*)calloc(nSlices, sizeof(*QTime));
 		  xyCentroidTime[0] = (double*)calloc(nSlices, sizeof(*xyCentroidTime[0]));
 		  xyCentroidTime[1] = (double*)calloc(nSlices, sizeof(*xyCentroidTime[1]));
 		  xySizeTime[0] = (double*)calloc(nSlices, sizeof(*xySizeTime[0]));
 		  xySizeTime[1] = (double*)calloc(nSlices, sizeof(*xySizeTime[1]));
-		  binTimeDistribution(QTime, pbin, tmin, sc.sliceDuration, nSlices, time, part, Po, np);
-		  binTransverseTimeDistribution(xyCentroidTime, NULL, pbin, tmin, sc.sliceDuration, nSlices, time, part, Po, np, 0.0, 0.0, 1, 1);
-		  binTransverseTimeDistribution(xySizeTime, NULL, pbin, tmin, sc.sliceDuration, nSlices, time, part, Po, np, 0.0, 0.0, 2, 2);
+		  if (!QTime || !xyCentroidTime[0] || !xyCentroidTime[1] || !xySizeTime[0] || !xySizeTime[1])
+		    bombElegantVA((char*)"Error in trackThroughSCMULT: unable to allocate slice arrays for %ld slices, t:[%le, %le], dt=%le\n",
+				  nSlices, tmin, tmax, sc.sliceDuration);
+#if USE_MPI
+		  /* a distributed worker with none of this bucket's particles keeps its calloc'd (zero) histograms
+		   * (part, time and pbin may be NULL) and still joins the reductions below */
+		  if (!(isSlave && distributedBeam) || np)
+#endif
+		  {
+		    binTimeDistribution(QTime, pbin, tmin, sc.sliceDuration, nSlices, time, part, Po, np);
+		    binTransverseTimeDistribution(xyCentroidTime, NULL, pbin, tmin, sc.sliceDuration, nSlices, time, part, Po, np, 0.0, 0.0, 1, 1);
+		    binTransverseTimeDistribution(xySizeTime, NULL, pbin, tmin, sc.sliceDuration, nSlices, time, part, Po, np, 0.0, 0.0, 2, 2);
+		  }
 #if USE_MPI
 	if (isSlave && distributedBeam) {
 	  /* Sum charge distribution across all processors */
 	  double *buffer;
 	  buffer = (double*)malloc(sizeof(double) * nSlices);
+	  if (!buffer)
+	    bombElegantVA((char*)"Error in trackThroughSCMULT: unable to allocate MPI buffer for %ld slices\n",
+			  nSlices);
 	  MPI_Allreduce(QTime, buffer, nSlices, MPI_DOUBLE, MPI_SUM, workers);
 	  memcpy(QTime, buffer, sizeof(double) * nSlices);
 	  for (int plane=0; plane<2; plane++) {
@@ -463,6 +582,12 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
 		        else
 			  xySizeTime[plane][iSlice] = sc.bunchData[iBucket].sigma[plane];
 		      }
+		    } else {
+		      /* Interpolation can use an empty neighboring slice. */
+		      for (int plane=0; plane<2; plane++) {
+		        xyCentroidTime[plane][iSlice] = sc.bunchData[iBucket].center[plane];
+		        xySizeTime[plane][iSlice] = sc.bunchData[iBucket].sigma[plane];
+		      }
 		    }
 		    QTime[iSlice] *= charge->macroParticleCharge;
 		  }
@@ -473,7 +598,9 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
 		    double *particleCoord = part[i];
 		    centroid[2] = 0;
 		    sigma[2] = sc.sliceDuration*c_mks; /* not actually used */
-		    if (sc.sliceInterpolation==0) {
+		    if (particleSlice<0 || particleSlice>(nSlices-1))
+		      continue; /* not binned, so no slice data; no kick */
+		    if (sc.sliceInterpolation==0 || nSlices<2) {
 		      for (int plane=0; plane<2; plane++) {
 		        centroid[plane] = xyCentroidTime[plane][particleSlice];
 		        sigma[plane] = xySizeTime[plane][particleSlice];
@@ -489,7 +616,7 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
 		      }
 		      else
 		        timeOffset = time[i] - (tmin + ib*sc.sliceDuration); /* distance to bin center */
-		      if ((timeOffset<0 && ib) || ib==nSlices-1) {
+		      if (ib && (timeOffset<0 || ib==nSlices-1)) {
 		        ib--;
 		        timeOffset += sc.sliceDuration;
 		      }
@@ -525,6 +652,9 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
           memcpy(part0[ipBucket[iBucket][ip]], part[ip], sizeof(double) * totalPropertiesPerParticle);
         );
       }
+      /* the strength integration in accumulateSCMULT() resumes from the unfiltered sizes */
+      for (int j=0; j<3; j++)
+	sc.bunchData[iBucket].sigma[j] = sc.bunchData[iBucket].rawSigma[j];
       sc.bunchData[iBucket].dmux = sc.bunchData[iBucket].dmuy = 0.0; /* reset space charge strength */
     }
   }
@@ -534,7 +664,7 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
   if (time && time!=time0)
     free(time);
   if (part && part!=part0)
-    free(part);
+    free_czarray_2d((void **)part, max_np, totalPropertiesPerParticle);
   if (isSlave || !distributedBeam)
     free_bunch_index_memory(time0, ibParticle, ipBucket, npBucket, nBuckets);
 
@@ -544,10 +674,27 @@ void trackThroughSCMULT(double **part0, int64_t np0, double Po, long iPass, ELEM
 #endif
 }
 
+/* Ratio of bunch[plane]*(bunch[0]+bunch[1]) to slice[plane]*(slice[0]+slice[1]): rescales the strength
+ * dmux/dmuy, integrated with the unfiltered whole-bunch sizes in bunch, to the sizes used for the kick
+ * (slice sizes, or filtered whole-bunch sizes).  Exactly 1 if the transverse sizes agree. */
+static double linearSliceScale(const double *bunch, const double *slice, int plane) {
+  if (bunch[0] == slice[0] && bunch[1] == slice[1])
+    return 1;
+  if (!(slice[plane] > 0 && bunch[plane] > 0 &&
+        slice[1-plane] >= 0 && bunch[1-plane] >= 0))
+    return 1;
+  double bunchSum = bunch[0] + bunch[1];
+  double sliceSum = slice[0] + slice[1];
+  if (bunchSum > DBL_MAX || sliceSum > DBL_MAX)
+    return 1;
+  double scale = (bunch[plane] / slice[plane]) * (bunchSum / sliceSum);
+  return scale > 0 && scale <= DBL_MAX ? scale : 1;
+}
+
 void linearSCKick(double *coord, ELEMENT_LIST *eptr, double *centroid, double *sigma, double charge, long iBunch) {
   double k0, kx, ky;
   if (sc.sliceDuration>0) {
-    k0 = sc.c1 /(sc.sliceDuration*c_mks) * charge * sqrt(PIx2);
+    k0 = sc.c1 /(sc.sliceDuration*c_mks*sc.beta0) * charge * sqrt(PIx2);
   } else {
     if (sc.uniform) {
       k0 = sc.c1 / sigma[2] * charge * sqrt(PI / 6.0);
@@ -557,10 +704,14 @@ void linearSCKick(double *coord, ELEMENT_LIST *eptr, double *centroid, double *s
   }
   if (sc.horizontal) {
     kx = k0 * sc.bunchData[iBunch].dmux / eptr->twiss->betax; /* From dmux to KL */
+    if (sc.sliceDuration>0)
+      kx *= linearSliceScale(sc.bunchData[iBunch].rawSigma, sigma, 0);
     coord[1] += kx * (coord[0] - centroid[0]);
   }
   if (sc.vertical) {
     ky = k0 * sc.bunchData[iBunch].dmuy / eptr->twiss->betay; /* From dmuy to KL */
+    if (sc.sliceDuration>0)
+      ky *= linearSliceScale(sc.bunchData[iBunch].rawSigma, sigma, 1);
     coord[3] += ky * (coord[2] - centroid[1]);
   }
 }
@@ -576,10 +727,10 @@ int nonlinearSCKick(double *coord, ELEMENT_LIST *eptr, double *centroid, double 
   z = coord[4] - centroid[2];
 
   if (sc.sliceDuration>0) {
-    k0 = sc.c1/(sc.sliceDuration*c_mks) * charge * PI;
+    k0 = sc.c1/(sc.sliceDuration*c_mks*sc.beta0) * charge * PI;
   } else {
     if (sc.uniform) {
-      k0 = sc.c1/sigma[2] * charge * PI / 12.0;
+      k0 = sc.c1/sigma[2] * charge * PI / sqrt(12.0);
     } else {
       k0 = sc.c1/sigma[2] * charge * exp(-sqr(z / sigma[2]) / 2.0) * sqrt(PI / 2.0);
     }
@@ -588,16 +739,16 @@ int nonlinearSCKick(double *coord, ELEMENT_LIST *eptr, double *centroid, double 
   // See V. Ziemann, SLAC-PUB-5582
   if (fabs(sigma[0]-sigma[1])/sigma[0]<1e-6) {
     // special case for round beams
-    double sig, r, dp, theta;
-    sig = (sigma[0] + sigma[1])/2;
-    dp = theta = 0;
-    if ((r = sqrt(sqr(x)+sqr(y)))>0) {
-      dp = (1- exp (-sqr(r/sig)/2))/r;
-      theta = atan2(y, x);
-    }
-    k0 *= sqrt(2/PI);
-    kick[0] = dp*cos(theta)*k0;
-    kick[1] = dp*sin(theta)*k0;
+    double sig = (sigma[0] + sigma[1])/2;
+    double normalizedX = x / sig;
+    double normalizedY = y / sig;
+    double t = 0.5 * (normalizedX * normalizedX + normalizedY * normalizedY);
+    double shape = t == 0 ? 1 : -expm1(-t) / t;
+    k0 *= sqrt(2/PI) * shape;
+    kx = sc.bunchData[iBunch].dmux / eptr->twiss->betax;
+    ky = sc.bunchData[iBunch].dmuy / eptr->twiss->betay;
+    kick[0] = k0 * kx * x;
+    kick[1] = k0 * ky * y;
   } else {
     short swapXY = 0;
     double sigmaMajor = sigma[0], sigmaMinor = sigma[1];
@@ -639,6 +790,11 @@ int nonlinearSCKick(double *coord, ELEMENT_LIST *eptr, double *centroid, double 
       kick[1] = ky * w.real() * (y>0 ? 1 : -1);
     }      
   }
+  if (sc.sliceDuration>0) {
+    /* rescale the whole-bunch strength from the unfiltered whole-bunch sizes to the sizes of this kick */
+    kick[0] *= linearSliceScale(sc.bunchData[iBunch].rawSigma, sigma, 0);
+    kick[1] *= linearSliceScale(sc.bunchData[iBunch].rawSigma, sigma, 1);
+  }
   return (1);
 }
 
@@ -657,6 +813,7 @@ void initializeSCMULT(ELEMENT_LIST *eptr, double **part0, int64_t np0, double Po
   if (!eptr->twiss)
     bombElegant((char *)"Twiss parameters must be calculated before SC tracking.", NULL);
 
+  sc.beta0 = Po / sqrt(sqr(Po) + 1.0);
 #ifdef DEBUG
   printf("initializeSCMULT 1, np=%" PRId64 "\n", np0);
   fflush(stdout);
@@ -720,6 +877,18 @@ void initializeSCMULT(ELEMENT_LIST *eptr, double **part0, int64_t np0, double Po
         np = np0;
         pbin = (long*)trealloc(pbin, sizeof(*pbin) * (max_np = np));
       } else {
+#if USE_MPI
+        /* With a distributed beam a worker with none of this bucket's particles does not skip it: it makes
+         * the same collective calls below with np=0, so each bucket's statistics come from all of its
+         * particles on all workers.  A bucket empty on all workers is skipped by all of them alike. */
+        if (isSlave && distributedBeam) {
+          int64_t npBucketTotal;
+          np = npBucket ? npBucket[iBucket] : 0;
+          MPI_Allreduce(&np, &npBucketTotal, 1, MPI_INT64_T, MPI_SUM, workers);
+          if (npBucketTotal == 0)
+            continue;
+        } else
+#endif
         if ((np = npBucket[iBucket]) == 0)
           continue;
 #ifdef DEBUG
@@ -730,7 +899,7 @@ void initializeSCMULT(ELEMENT_LIST *eptr, double **part0, int64_t np0, double Po
           if (part)
             free_czarray_2d((void **)part, max_np, totalPropertiesPerParticle);
           part = (double **)czarray_2d(sizeof(double), np, totalPropertiesPerParticle);
-          time = (double *)tmalloc(sizeof(*time) * np);
+          time = (double *)trealloc(time, sizeof(*time) * np);
           pbin = (long *)trealloc(pbin, sizeof(*pbin) * np);
           max_np = np;
         }
@@ -752,8 +921,8 @@ void initializeSCMULT(ELEMENT_LIST *eptr, double **part0, int64_t np0, double Po
   }
 
 #if USE_MPI
-  // Share data with master?
-  MPI_Barrier(MPI_COMM_WORLD);
+  if (distributedBeam)
+    MPI_Barrier(MPI_COMM_WORLD);
 #endif
 
   if (pbin)
@@ -761,7 +930,7 @@ void initializeSCMULT(ELEMENT_LIST *eptr, double **part0, int64_t np0, double Po
   if (time && time!=time0)
     free(time);
   if (part && part!=part0)
-    free(part);
+    free_czarray_2d((void **)part, max_np, totalPropertiesPerParticle);
   if (isSlave || !distributedBeam)
     free_bunch_index_memory(time0, ibParticle, ipBucket, npBucket, nBuckets);
   
@@ -792,12 +961,18 @@ void accumulateSCMULT(double **part0, int64_t np0, double Po, ELEMENT_LIST *eptr
   /* long ib, nb = 0, n_binned = 0; */
   long iBucket, nBuckets;
   int64_t max_np = 0, ip, np;
-  TWISS *twiss0;
+  TWISS *twiss0, *twissEntrance;
   double dmux, dmuy, temp;
   double length;
 
-  twiss0 = (eptr->pred)->twiss;
-  
+  /* entrance Twiss parameters: those at the exit of the predecessor or, for the first element of the
+   * beamline, the starting values of the beamline (NULL if not available) */
+  if (eptr->pred)
+    twissEntrance = eptr->pred->twiss;
+  else
+    twissEntrance = sc.haveStartTwiss ? &sc.startTwiss : NULL;
+  twiss0 = twissEntrance;
+
 #ifdef DEBUG
   printf("accumulateSCMULT 1, np=%" PRId64 "\n", np0);
   fflush(stdout);
@@ -805,7 +980,7 @@ void accumulateSCMULT(double **part0, int64_t np0, double Po, ELEMENT_LIST *eptr
 
 #ifdef HAVE_GPU
   if (SCMULT_DEVICE_SUMS && (isSlave || !distributedBeam) && sc.nBunches == 1 && sc.bunchData &&
-      eptr && eptr->twiss && eptr->pred && eptr->pred->twiss &&
+      eptr && eptr->twiss && twiss0 &&
       gpu_scmult_can_skip_cpu(np0, idSlotsPerBunch)) {
     temp = sc.bunchData[0].sigma[0] + sc.bunchData[0].sigma[1];
     dmux = twiss0->betax / sc.bunchData[0].sigma[0] / temp;
@@ -850,6 +1025,18 @@ void accumulateSCMULT(double **part0, int64_t np0, double Po, ELEMENT_LIST *eptr
         np = np0;
         pbin = (long*)trealloc(pbin, sizeof(*pbin) * (max_np = np));
       } else {
+#if USE_MPI
+        /* With a distributed beam a worker with none of this bucket's particles does not skip it: it makes
+         * the same collective calls below with np=0, so each bucket's statistics come from all of its
+         * particles on all workers.  A bucket empty on all workers is skipped by all of them alike. */
+        if (isSlave && distributedBeam) {
+          int64_t npBucketTotal;
+          np = npBucket ? npBucket[iBucket] : 0;
+          MPI_Allreduce(&np, &npBucketTotal, 1, MPI_INT64_T, MPI_SUM, workers);
+          if (npBucketTotal == 0)
+            continue;
+        } else
+#endif
         if ((np = npBucket[iBucket]) == 0)
           continue;
 #ifdef DEBUG
@@ -860,7 +1047,7 @@ void accumulateSCMULT(double **part0, int64_t np0, double Po, ELEMENT_LIST *eptr
           if (part)
             free_czarray_2d((void **)part, max_np, totalPropertiesPerParticle);
           part = (double **)czarray_2d(sizeof(double), np, totalPropertiesPerParticle);
-          time = (double *)tmalloc(sizeof(*time) * np);
+          time = (double *)trealloc(time, sizeof(*time) * np);
           pbin = (long *)trealloc(pbin, sizeof(*pbin) * np);
           max_np = np;
         }
@@ -869,7 +1056,12 @@ void accumulateSCMULT(double **part0, int64_t np0, double Po, ELEMENT_LIST *eptr
           memcpy(part[ip], part0[ipBucket[iBucket][ip]], sizeof(double) * totalPropertiesPerParticle);
         }
       }
-      
+
+      /* entrance Twiss parameters for every bucket (twiss0 is set to the exit values below) */
+      if (!twissEntrance || !eptr->twiss)
+        bombElegantVA((char*)"Twiss parameters are not available at the entrance or exit of %s#%ld for SCMULT. Twiss parameters must be calculated for every element tracked with space charge.\n",
+                      eptr->name, eptr->occurence);
+      twiss0 = twissEntrance;
       temp = sc.bunchData[iBucket].sigma[0] + sc.bunchData[iBucket].sigma[1];
       dmux = twiss0->betax / sc.bunchData[iBucket].sigma[0] / temp;
       dmuy = twiss0->betay / sc.bunchData[iBucket].sigma[1] / temp;
@@ -893,8 +1085,8 @@ void accumulateSCMULT(double **part0, int64_t np0, double Po, ELEMENT_LIST *eptr
     }
   }
 #if USE_MPI
-  // Share data with master?
-  MPI_Barrier(MPI_COMM_WORLD);
+  if (distributedBeam)
+    MPI_Barrier(MPI_COMM_WORLD);
 #endif
 
   if (pbin)
@@ -902,7 +1094,7 @@ void accumulateSCMULT(double **part0, int64_t np0, double Po, ELEMENT_LIST *eptr
   if (time && time!=time0)
     free(time);
   if (part && part!=part0)
-    free(part);
+    free_czarray_2d((void **)part, max_np, totalPropertiesPerParticle);
   if (isSlave || !distributedBeam)
     free_bunch_index_memory(time0, ibParticle, ipBucket, npBucket, nBuckets);
 }
