@@ -740,12 +740,12 @@
           "steering_Kp"
           "steering_Ki"
           "steering_Kd"
-          "rf_Kp"
-          "rf_Ki"
-          "rf_Kd"
+          "frequency_Kp"
+          "frequency_Ki"
+          "frequency_Kd"
           "corrector_limit"
-          "rf_frequency_limit"
-          "rf_response_scale"
+          "frequency_limit"
+          "frequency_response_scale"
           "anti_windup"
           "reset_filters_each_step"
           "bpm_noise"
@@ -759,13 +759,13 @@
           "rf_phase_limit"
           "energy_response_scale"
           "passes_between_updates"
-          "rf_update_multiplier"
+          "frequency_update_multiplier"
           "subtract_dispersion"
           "bpm_filter_file"
           "steering_filter_file"
           "rf_phase_filter_file"
-          "rf_frequency_filter_file"
-          "rf_bpm_filter_file"
+          "frequency_filter_file"
+          "frequency_bpm_filter_file"
           "output"
           "output_interval"
           "center_on_orbit"
@@ -2327,12 +2327,12 @@
           (cons "steering_Kp" "double")
           (cons "steering_Ki" "double")
           (cons "steering_Kd" "double")
-          (cons "rf_Kp" "double")
-          (cons "rf_Ki" "double")
-          (cons "rf_Kd" "double")
+          (cons "frequency_Kp" "double")
+          (cons "frequency_Ki" "double")
+          (cons "frequency_Kd" "double")
           (cons "corrector_limit" "double")
-          (cons "rf_frequency_limit" "double")
-          (cons "rf_response_scale" "double")
+          (cons "frequency_limit" "double")
+          (cons "frequency_response_scale" "double")
           (cons "anti_windup" "long")
           (cons "reset_filters_each_step" "long")
           (cons "bpm_noise" "double")
@@ -2346,13 +2346,13 @@
           (cons "rf_phase_limit" "double")
           (cons "energy_response_scale" "double")
           (cons "passes_between_updates" "long")
-          (cons "rf_update_multiplier" "long")
+          (cons "frequency_update_multiplier" "long")
           (cons "subtract_dispersion" "long")
           (cons "bpm_filter_file" "STRING")
           (cons "steering_filter_file" "STRING")
           (cons "rf_phase_filter_file" "STRING")
-          (cons "rf_frequency_filter_file" "STRING")
-          (cons "rf_bpm_filter_file" "STRING")
+          (cons "frequency_filter_file" "STRING")
+          (cons "frequency_bpm_filter_file" "STRING")
           (cons "output" "STRING")
           (cons "output_interval" "long")
           (cons "center_on_orbit" "long")
