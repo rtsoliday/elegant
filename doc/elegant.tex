@@ -33,7 +33,7 @@
 \begin{document}
 
 \title{User's Manual for {\tt elegant}}
-\author{Program Version 2026.5\\Advanced Photon Source\\Michael Borland\\ \date{\today}}
+\author{Program Version 2027.1\\Advanced Photon Source\\Michael Borland\\ \date{\today}}
 \maketitle
 
 Note: another source of help for {\tt elegant} is the on-line
@@ -49,36 +49,213 @@ at a high level.
 Starting in Version 2025.4, AI coding assistants have been used for addition of new features and generation
 of documentation.
 
-\section{Highlights of What's New in Version 2026.5}
+\section{Highlights of What's New in Version 2027.1}
 
 Here is a summary of what's changed since release 2026.4.  Historical change logs are collected in Section
 \ref{sect:changeLog}.
 
+A significant number of bug fixes, marked with an asterisk, were triggered by an AI scan by N. Kuklev (FNAL) and
+subsequent similar work by others.
+The bugs were fixed by M. Borland using Claude Code Opus 5.5, GPT-6.2 Astra, and Gemini 4 Neon.
+These were used to help develop and validate solutions, often using a relay or council-of-LLMs methodology.
+Some of these fixes change the results of common calculations, though largely not by a significant amount.
+Many of them pertain to cases that most users would never encounter.
+
 \subsection{Bug Fixes for Elements}
 
 \begin{itemize}
-\item \verb|CBSCAT| (Compton backscattering) automatically uses the exact-recoil model when the Klein-Nishina cross-section is chosen,
-   to correct an inconsistency in the conventions for the reference angle (photon vs electron).
+\item \verb|CBSCAT| (Compton backscattering) automatically uses the exact-recoil model when the Klein-Nishina
+  cross-section is chosen, to correct an inconsistency in the conventions for the reference angle (photon vs electron).
+\item In \verb|RFCW| with \verb|LSC=1|, the calculation used the initial momentum instead of the local momentum.*
+\item \verb|KQUAD| fringe effects ignored \verb|FSE| and, when the strength was given by \verb|B| and \verb|BORE|,
+  used \verb|K1| instead, whose value could change after a matrix or Twiss computation. \verb|K1| is now
+  consistently ignored when \verb|BORE| is nonzero.*
+\item Second-order \verb|RFCA| and \verb|RFCW| matrices placed the path-length terms in $x^{\prime 2}$ and $y^{\prime 2}$ in
+  the momentum row ($T_{622}$, $T_{644}$) instead of the longitudinal-coordinate row ($T_{522}$, $T_{544}$).
+\item The \verb|CCBEND| and \verb|LGBEND| elements were making second-order errors in computation of pathlength due to
+  coordinate transformations at the ends.*
+\item The \verb|GFWIGGLER| and \verb|CWIGGLER| elements were leaving virtual coordinate misalignments uncorrected when
+  \verb|DX|, \verb|DY|, or \verb|DZ| was nonzero.*
+\item With spin tracking, tilted \verb|KQUAD|, \verb|KSEXT|, \verb|KOCT|, \verb|KQUSE|, and \verb|DQCOR| elements
+  rotated the spin coordinates by twice the tilt angle, so that spins precessed about an incorrectly rotated axis.
+  Particle coordinates were not affected.*
+\item Yawed \verb|UKICKMAP| and \verb|GKICKMAP| elements evaluated the kick map half a slice upstream of where the
+  kick is applied.*
+\item With \verb|SYNCH_RAD| or \verb|ISR|, \verb|UKICKMAP| applied a radiation kick to the wrong particle when a
+  particle was lost.*
+\item With \verb|ISR=1| and \verb|SYNCH_RAD=0|, \verb|GKICKMAP| applied the classical radiation energy loss as well as
+  the quantum excitation.*
+\item With \verb|SYNCH_RAD| or \verb|ISR|, the \verb|LSRMDLTR| radiation was correct only for particles at the reference
+  momentum; for particles with momentum $p \ne p_{ref}$, the energy loss was incorrect, scaling like $p_{ref}^3/p$.
+\item With spin tracking of positively-charged particles, \verb|CSBEND|, \verb|CCBEND|, and \verb|LGBEND| reversed
+  the spin precession, as did \verb|SOLE| when given by its field \verb|B|.*
+\item The \verb|narrowcone|, \verb|widecone|, and \verb|vonmises-fisher| modes of \verb|POLAR| gave NaN spins when the
+  desired polarization direction was along $+z$ or $-z$.*
+\item For \verb|CSBEND|, \verb|FSE_DIPOLE| scaled the octupole and higher terms given by \verb|K3|--\verb|K8| or
+  \verb|B3|--\verb|B8|, but not the quadrupole and sextupole terms given by \verb|F1|, \verb|F2|, \verb|G1|, and \verb|G2|.
+  Now it scales none of the former and all of the latter, which are fractions of the main field at \verb|XREFERENCE|.*
+\item In tracking, \verb|CSBEND| scaled the \verb|XKICK| and \verb|YKICK| steering kicks by \verb|1+FSE+FSE_DIPOLE|.*
+\item With \verb|FSE_CORRECTION|, \verb|CSBEND| scaled the multipoles given by \verb|K1|--\verb|K8| or \verb|B1|--\verb|B8|
+  by the dipole-field correction, in tracking and in the matrix. The correction now affects them as \verb|FSE_DIPOLE|
+  does.*
+\item With \verb|CHANGE_T=1|, \verb|RFCA| with \verb|N_KICKS|$>1$ subtracted the clock-wrap time interval again for
+  every kick after the first, and the \verb|LINEARIZE| option subtracted it twice. Because the interval is a whole
+  number of rf periods, only round-off was affected. With \verb|BODY_FOCUS_MODEL="SRS"|, however, the
+  longitudinal coordinate itself was reduced once per kick, so the time coordinate of the beam
+  became negative and jumped back every \verb|N_KICKS| passes, and the tracking clock
+  used by other time-dependent elements was wrong by up to \verb|N_KICKS|$-1$ revolution periods. The energy
+  gain was not affected. The same applied to \verb|RFCW|.*
+\item With \verb|CHANGE_T=1| on one rf cavity, other \verb|RFCA|, \verb|RFCW|, \verb|MODRF|, and fixed-frequency
+  \verb|RAMPRF| elements did not receive the promised phase correction for the time removed, so a cavity
+  that is not a harmonic of the \verb|CHANGE_T| cavity used the wrong rf phase. \verb|MODRF| also evaluated its
+  amplitude modulation and start and end times on the reduced time, and \verb|RAMPRF| read its voltage
+  ramp ahead of the true time. A warning is now given for \verb|MODRF| with phase modulation and for
+  \verb|RAMPRF| with frequency or phase ramps, which can't be fully corrected.
+\item If more than one \verb|RFCA| or \verb|RFCW| element had \verb|CHANGE_T|$\neq 0$, each removed whole periods
+  of its own rf from the time coordinate, so a cavity far enough from the first one shifted the time seen by
+  the others and gave wrong energy gain. Now only the first such cavity in the beamline
+  removes time; \verb|CHANGE_T| is ignored on the others, with a warning, and they are compensated like any other
+  cavity. Cavities with \verb|FREQ=0| or skipped via \verb|&ignore_elements| are passed over in choosing it.
+\item When tune shift with amplitude was computed by tracking (\verb|&tune_shift_with_amplitude| with
+  \verb|turns|$>0$) and the twiss parameters were updated during tracking (e.g., because commands like \verb|&modulate_elements|,
+  \verb|&ramp_elements|, or \verb|&link_elements| changed a magnet), the test-particle tracking was repeated at each
+  update, inside the main tracking run. This disturbed the main run so that results would be inconsistent.*
+\item \verb|&tune_shift_with_amplitude| reduced \verb|x1| and \verb|y1| when particles were lost or the tunes changed
+  too much, and kept the reduced values for every later computation (later steps, optimization, and updates), so
+  results depended on what came before. Each computation now starts from the values given.*
+\item \verb|&tune_shift_with_amplitude| ignored \verb|scale_down_factor|, \verb|scale_up_factor|, and
+  \verb|scale_up_limit|.*
+\item Under \verb|Pelegant|, every processor tried to write the \verb|&tune_shift_with_amplitude| \verb|tune_output|
+  file, so the run stopped with a ``file is locked'' error. Only one processor writes it now.
+\item \verb|n_passes_fiducial| applied not only to the fiducial beam but to every tracking call that set up the energy
+  profile. It now applies only to the fiducial beam of \verb|&track|.
+\item The \verb|s| column of the \verb|&frequency_map| output, the path length per pass, was incorrect.
+\item An \verb|RFCA| or \verb|RFCW| with \verb|CHANGE_T=1| and \verb|VOLT=0| did not remove any time, so time
+  coordinates grew without limit if the voltage was zero or was ramped or modulated to zero during tracking. Time is now
+  removed whatever the voltage.
+\item With \verb|CHANGE_T=1| on an rf cavity, the \verb|WATCH| \verb|dCt| and \verb|dt| columns drifted by a revolution
+  period per pass, because the reference time didn't account for the time removed by the cavity. The reference time
+  (also given as \verb|PassCentralTime|) is now reduced by the same amount, so these columns are the same as without
+  \verb|CHANGE_T|. The same was done for \verb|HISTOGRAM|.
+\item \verb|WATCH| with \verb|AUTO_REFERENCE=1| took the highest frequency of any \verb|RFCA| or \verb|RFCW|, including
+  non-harmonic cavities, cavities with no voltage left at the default frequency, and ignored cavities, so \verb|dCt| and
+  \verb|dt| could drift steadily. It now uses the \verb|CHANGE_T| cavity or, if none, the active cavity with the largest voltage.
+  If no cavity has voltage, the highest frequency is still used, with a warning.
+\item \verb|modulate_elements|, \verb|ramp_elements|, and \verb|link_elements| no longer accept \verb|CHANGE_T| as a
+  parameter to change, since changing it during tracking would corrupt the time bookkeeping. Use \verb|alter_elements|
+  to perform one-time changes if needed.
+\item If the \verb|FREQ| of the \verb|CHANGE_T| cavity itself changed during tracking (e.g., through
+  \verb|modulate_elements| or \verb|ramp_elements|), the time it had removed earlier was no
+  longer a whole number of its rf periods, so its phase, and hence the beam dynamics, differed from the
+  \verb|CHANGE_T=0| result and drifted relative to other cavities (e.g., a harmonic cavity modulated with it). The cavity
+  now compensates its own phase for time removed at other frequencies.
+\item For \verb|KQUAD| and \verb|KSEXT| (and \verb|CCBEND|) with separate body and edge multipole files, the
+  minimum and maximum normal and skew order cutoffs (e.g., \verb|MIN_NORMAL_ORDER|, \verb|MAX_SKEW_ORDER|) were applied
+  to edge-file rows using the order labels of the corresponding body-file rows, so edge multipoles of the wrong orders
+  were removed or kept. Each edge row now uses its own order.
+\item For \verb|CCBEND| with negative \verb|ANGLE|, the signs of the higher multipoles were incorrect under some circumstances,
+  for example when the reference order was odd.
+\item \verb|WAKE|, \verb|TRWAKE| and \verb|CWAKE| with nonzero \verb|N_BINS|: in \verb|Pelegant|, results depended on the
+  number of processors, because each processor centered the bins on its own particles, and in bunched-beam mode a run
+  could hang if some processors had no particles from one of the bunches;* and \verb|TRWAKE| with a single bunch
+  centered the bins at zero time instead of on the bunch, so the wake kick could be missing or partial.
+\item \verb|WAKE| elements reading the same file but different \verb|TCOLUMN| or \verb|WCOLUMN| all used the columns
+  of the first such element; \verb|TRWAKE| elements could likewise share the wrong wake data in rare cases (e.g., an
+  omitted \verb|WYCOLUMN| versus a column named \verb|NULL|).
+\item \verb|ZTRANSVERSE| with \verb|BROAD_BAND=1| used twice the correct zero-frequency impedance, which added a small
+  kick to all particles, including those ahead of the source, whose size depended on the number of bins.
+\item Several problems with space charge from \verb|insert_sceffects| (\verb|SCMULT|) were fixed:
+  \begin{itemize}
+  \item Multiple bunches: in \verb|Pelegant|, the statistics of different bunches could be merged, or the run could
+    hang, when some processors had no particles from one of the bunches (e.g., a multibunch beam read from a single
+    page in bunch order); bunches after the first used the wrong beta functions in the strength calculation; and with
+    \verb|averaging_factor| less than 1, each bunch's beam sizes were averaged with those of another bunch.
+  \item Slicing (\verb|slice_duration|): the strength of each slice's kick was computed from the whole-bunch beam sizes
+    instead of the slice sizes; with \verb|slice_interpolation|, empty slices had zero centroids and sizes, so kicks
+    near the ends of the bunch depended on its transverse position; and all sliced kicks were too weak by a factor
+    $\beta=v/c$.
+  \item Nonlinear mode: with only one of \verb|horizontal| and \verb|vertical| set, both planes were kicked; for round beams, the kick omitted the integrated space charge strength, so it was wrong by a
+    factor of about 1~m divided by the spacing of the \verb|SCMULT| elements; with \verb|averaging_factor| less
+    than 1, the strength used the unfiltered beam sizes while the shape of the field used the filtered ones; and with
+    \verb|uniform_distribution|, the kick was too weak by a factor of $\sqrt{12}$.
+  \item Particles lost in an element were included in the beam sizes used for the space charge strength;
+    \verb|clear=1| left the command unusable for later insertions; and in \verb|Pelegant|, a beam that was not
+    distributed among the processors received no unsliced space charge kick.
+  \item Placement: with \verb|skip=0|, no kick was inserted if no element matched \verb|name|/\verb|type|; with
+    \verb|skip| positive, the beamline after the last kick got no space charge. In both cases a kick is now added
+    at the end of the beamline, with a warning.
+  \item A beamline starting with an element of nonzero length crashed; that element's entrance Twiss parameters
+    are now taken from the beamline's starting values, and missing Twiss parameters give an error message.
+  \item A second \verb|run_setup| after \verb|insert_sceffects| crashed; it now runs, without space charge
+    unless \verb|insert_sceffects| is given again.
+  \end{itemize}
 \end{itemize}
+
 
 \subsection{Bug Fixes for Commands}
 \begin{itemize}
-\item None.
+\item \verb|CCBEND| and \verb|LGBEND| radiation totals omitted repeated periods in \verb|twiss_output| with
+  \verb|n_periods|$> 1$.*
+\item Second- and third-order chromaticity from \verb|twiss_output| was wrong when 
+  \verb|n_periods|$> 1$.*
+\item \verb|slice_analysis| incorrectly omitted the mean slice momentum for normalized emittance computation.*
+\item \verb|slice_analysis| output at an element included particles lost in that element.*
+\item \verb|chaos_map| was broken since release 2020.5. Instead of tracking forward $n$ turns and backward
+  $n$ turns, it was tracking backward $2n$ turns. Thanks to forum user \verb|cmclauchlin| for the bug report.
+\item \verb|chaos_map| columns \verb|Log10dF|, \verb|Log10dJx|, and \verb|Log10dJy| contained natural
+  logarithms. They now contain base-10 logarithms, so values are smaller in magnitude by a factor of 2.303.
+  Thanks to forum user \verb|cmclauchlin| for the bug report.
+\item The manual described \verb|start_from_centroid| and \verb|start_from_dp_centroid| of \verb|closed_orbit| as
+  starting the closed orbit from the beam centroids or computing it for the beam's momentum centroid. These parameters
+  have been ignored since early 2017 (the closed orbit does not use the beam), and the manual now says so.
+  The default for \verb|start_from_centroid| is now 0, and a warning is given if either parameter is nonzero.
+  Results are unchanged.
 \end{itemize}
 
 \subsection{New and Modified Elements}
 \begin{itemize}
-\item None.
+\item The \verb|RFCA| and \verb|RFCW| matrix (to second order) and matrix-method tracking (\verb|N_KICKS=0|)
+  now use a common model in which the energy gain is linear along the cavity, each particle's phase
+  slips according to its average speed, and the transverse motion and time of
+  flight are integrated exactly. This corrects matrix-method tracking, which computed the time of flight
+  at the entrance velocity, and adds the longitudinal terms and $\beta<1$ effects to the matrix. With
+  \verb|STANDING_WAVE=1|, the field is uniform along the cavity, giving a transit-time factor. Ring optics
+  and tracking are essentially unchanged. In linacs, the old entrance-velocity time of flight added a
+  spurious $R_{56}$ of order $-L/\gamma_i^2$ per cavity (e.g., $-1.3\times 10^{-5}$~m for a 3-m cavity at
+  150~MeV), so bunch-compression results for injector linacs change by a few tenths of a percent to about
+  1\%, and arrival times shift. Low-energy results change significantly. Matrices for cavities near
+  zero energy gain (e.g., chirping cavities at the zero crossing) are now computed accurately; the old
+  matrix could lose precision there (a 3\% chromaticity error in one example). The new
+  \verb|PHASE_AT_CENTER| parameter (default 1) keeps \verb|PHASE| as the reference particle's phase at the
+  cavity center, and the fiducial time (e.g., one saved from an earlier version and reloaded through
+  \verb|T_REFERENCE|) at the center, as before. Setting it to 0 refers both to the cavity entrance. Kick
+  tracking (\verb|N_KICKS|$>0$) now uses the same convention, so the two methods agree; previously it
+  referred \verb|PHASE| and the fiducial time to the first kick, so results for low-energy or
+  standing-wave cavities, and fiducial times saved for kick-tracked cavities, change. Kick tracking now
+  converges as $1/N^2$ instead of $1/N$. A warning is given for \verb|STANDING_WAVE=1| with
+  \verb|PHASE_AT_CENTER=1|. With \verb|END1_FOCUS|/\verb|END2_FOCUS|, the matrix method's end lenses
+  now use the accelerating gradient at each end rather than the average gain, and the entrance lens's
+  kick is included in the time of flight, as in kick tracking; this matters at low energy (e.g.,
+  transverse moments of a 10~MeV beam change by 1--2\%). The SRS body-focus model is unchanged. See the
+  \verb|RFCA| entry for details.*
+\item The third-order chromatic terms $U_{i66j}$ ($\delta^2 x$, $\delta^2 x'$, $\delta^2 y$, $\delta^2 y'$) of
+  the \verb|QUAD| matrix and of the quadrupole--sextupole matrix used for \verb|KQUSE| and for zero-angle
+  bends with both \verb|K1| and \verb|K2| are now computed from exact closed forms. The previous
+  perturbative expressions were approximate, typically by 0.3--5\%. Only third-order matrices change.
 \end{itemize}
 
 \subsection{New and Modified Commands}
 \begin{itemize}
+\item \verb|touschek_scatter| now stops with an error if the beamline contains collective effects, which are
+  meaningless for the scattered particles: a \verb|CHARGE| element with nonzero charge, impedance, wake, space-charge
+  and similar elements, or \verb|CSRCSBEND|, \verb|CSRDRIFT|, \verb|LSCDRIFT| and \verb|RFCW| elements with CSR, LSC or
+  wakes turned on.
 \item The \verb|fast_orbit_feedback| command was added, offering simulation of fast orbit feedback using
   turn-by-turn beam position data from tracking.
 \item The \verb|steering_element| command was augmented to support targetting steering elements to the
   orbit correction command or the fast orbit feedback command.
 \item The \verb|ion_effects| commmand now supports neutralization, i.e., ion fields affect ion motion and
-  electron fields affect electron motion.
+  electron fields affect electron motion. This was implemented by J. Calvey.
 \item The \verb|closed_orbit|, \verb|correct|, and \verb|correction_matrix_output| support a new value for the
   \verb|fixed_length| and \verb|fixed_length_matrix| parameters. In particular, when a value of \verb|2| is given, a
   six-dimensional closed orbit method is used.  Previously, a similar method was available using a value of \verb|1|,
@@ -103,6 +280,7 @@ are listed in Section \ref{sect:tools}.
 Changes to these tools in this release include
 \begin{itemize}
 \item Add manual page for the program \verb|quantumLifetime|, which was added several years ago but not documented at the time.
+\item Bug fix: \verb|elegantto| wrote zero gradient for \verb|KQUAD| elements specified by \verb|B| and \verb|BORE|.
 \end{itemize}
 
 \subsection{Known Bugs, Problems, and Limitations}
@@ -1602,8 +1780,14 @@ the tracking is appropriate to simulation of dynamics from a touschek scattering
   \cite{Li-arxiv-1912.00121}. The number of passes tracked is still controlled by the \verb|n_passes| parameter of 
   \verb|run_control|. In addition, the number of iterations of forward and backward tracking is given by the
   value of \verb|forward_backward|.
+  Each iteration tracks forward through the beamline and then backward through a reversed copy of it, and the
+  output gives the resulting change in normalized transverse coordinates, \verb|dF|, together with
+  \verb|Log10dF|.  For regular motion, \verb|dF| is at the level of rounding errors.  Backtracking must be
+  supported by every element in the beamline, and radiation and other irreversible effects should be turned
+  off.
   If zero, a less interesting technique is used that computes the change in $J_x$ and $J_y$ from tracking with
-  small changes in initial conditions.
+  small changes in initial conditions, given in columns \verb|dJx|, \verb|dJy|, \verb|Log10dJx|, and
+  \verb|Log10dJy|.
 \item \verb|change_x|, \verb|change_y| --- If  \verb|forward_backward| is zero, gives the perturbation to 
   initial x and y used to assess chaotic motion from divergence of trajectories.
 \item \verb|verbosity| --- If nonzero, prints possibly useful information while running.
@@ -1725,7 +1909,7 @@ This parameter was added in version 2026.3 and changed the default behavior for 
 &closed_orbit
     STRING output = NULL;
     long output_monitors_only = 0;
-    long start_from_centroid = 1;
+    long start_from_centroid = 0;
     long start_from_dp_centroid = 0;
     double closed_orbit_accuracy = 1e-12;
     double closed_orbit_accuracy_requirement = 1e-7;
@@ -1751,17 +1935,10 @@ the closed orbits will be written.  Recommended value: ``\%s.clo''.
 \item \verb|output_monitors_only| --- If non-zero, indicates that the
 closed orbit output should include only the data at the locations of
 the beam-position monitors.
-\item \verb|start_from_centroid| --- A flag indicating whether to
-force the computation to start from the centroids of the beam
-distribution.
-\item \verb|start_from_dp_centroid| --- A flag indicating whether to 
-force the computation to use the momentum centroid of the beam 
-for the closed orbit.  This can allow computing the closed orbit
-for an off-momentum beam, then starting the beam on that orbit
-using the \verb|offset_by_orbit| or \verb|center_on_orbit| parameters
-of the \verb|track| command.  In contrast to the \verb|start_from_centroid|,
-this command doesn't force the algorithm to start from the beam
-transverse centroids.
+\item \verb|start_from_centroid| --- Ignored. The closed orbit computation does not use the
+  beam, so the closed orbit does not depend on the beam centroids.
+\item \verb|start_from_dp_centroid| --- Ignored. The closed orbit is not computed for the momentum
+  centroid of the beam; with \verb|fixed_length=0|, it is computed for zero momentum offset.
 \item \verb|closed_orbit_accuracy| --- The desired accuracy of the
 closed orbit, in terms of the difference between the start and end
 coordinates, in meters. Iteration will terminate when this value is achieved.
@@ -3329,8 +3506,8 @@ The cadence is set by \verb|passes_between_updates| (required): each fast FOFB i
 tracks the beam for \verb|passes_between_updates| turns (the readout ``tick'').  The
 \verb|n_passes| field of \verb|run_control| is \emph{not} used by this command.  The number
 of fast iterations is \verb|n_steps|.  The slow RF-frequency loop (below) updates once every
-\verb|rf_update_multiplier| fast iterations, so its interval is
-$\verb|rf_update_multiplier|\times\verb|passes_between_updates|$ turns.  Each turn, every
+\verb|frequency_update_multiplier| fast iterations, so its interval is
+$\verb|frequency_update_multiplier|\times\verb|passes_between_updates|$ turns.  Each turn, every
 monitor reading is pushed through a first-order digital IIR filter (see
 \verb|bpm_filter_file|) so that the tick averages the betatron oscillation down to the closed
 orbit.  At the end of each tick the filtered orbit is projected into actuator space through
@@ -3365,15 +3542,24 @@ is the DC orbit/energy knob, $\delta=-(1/\alpha_c)(\Delta f/f_0)$, so an integra
 nails zero steady-state horizontal error.  All selected cavities form one joint actuator
 (a common fractional detuning).  The response at the monitors is the analytic dispersive
 term $\partial x_i/\partial f=-\eta_i/(\alpha_c f_0)$, and the knob is driven by its own scalar
-PID class (\verb|rf_Kp/Ki/Kd|, all zero by default).  Two arrangements are available.
+PID class (\verb|frequency_Kp/Ki/Kd|, all zero by default).  Frequency changes are phase-continuous,
+as for a real rf source: at each change the cavity's phase is shifted by $-2\pi\Delta f\,t_s$, where
+$t_s$ is the time at which the beam starts the pass, so the cavity phase does not jump.  Each cavity keeps its own
+shift, so this also holds for a cavity that shares a \verb|PHASE_REFERENCE| with others, whichever cavity set it.
+The actuated elements must be \verb|RFCA| or \verb|RFCW| with item \verb|FREQ|.  The clock for $t_s$
+starts at the mean arrival time of the beam on the first pass, which need not be zero (e.g., a bunch placed in a
+later rf bucket), and advances by one revolution time, at the frequency then in effect, per pass.  The frequency itself still
+changes in steps: a new value takes effect at the start of a pass and is held for the whole pass, so the phase
+has a change of slope, not a jump, at each step.  A \verb|frequency_filter_file| spreads a correction over many
+passes, making the individual steps smaller.  Two arrangements are available.
 
 \emph{Separate loop} (\verb|include_rf_frequency=1|).  The knob is \emph{not} folded into the
 fast corrector matrix; it has its own single-column matrix with the analytic dispersive response
 $\partial x_i/\partial f=-\eta_i/(\alpha_c f_0)$, its own pseudo-inverse, and its own scalar
-PID class (\verb|rf_Kp/Ki/Kd|, all zero by default, so the RF loop is off until \verb|rf_Ki|
-is set; expect $\verb|rf_Ki|\ll\verb|steering_Ki|$).  It acts at the slow cadence
-(\verb|rf_update_multiplier|) on a dedicated, optionally longer-filtered orbit readout (see
-\verb|rf_bpm_filter_file|), which lets it reject the synchrotron line that would otherwise
+PID class (\verb|frequency_Kp/Ki/Kd|, all zero by default, so the RF loop is off until \verb|frequency_Ki|
+is set; expect $\verb|frequency_Ki|\ll\verb|steering_Ki|$).  It acts at the slow cadence
+(\verb|frequency_update_multiplier|) on a dedicated, optionally longer-filtered orbit readout (see
+\verb|frequency_bpm_filter_file|), which lets it reject the synchrotron line that would otherwise
 destabilize its integrator while the fast steering loop keeps a short filter for bandwidth.
 When the RF-frequency loop is active and no RF-phase column is present, the fast corrector
 solve is automatically made \emph{dispersion-blind}: the $\eta$-shaped mode is projected out
@@ -3390,29 +3576,29 @@ dispersive orbit that the same step's corrector change will itself produce (each
 column includes its path-length effect when \verb|fixed_length_matrix| is 1 or 2), rather than
 seeing it a step later.  This mode cannot be combined with \verb|include_rf_phase|, because both
 columns are proportional to $\eta$ and together make the matrix singular; it uses the
-\verb|bpm_filter_file| orbit (setting \verb|rf_bpm_filter_file| is an error), and
-\verb|rf_update_multiplier| is ignored.  Use \verb|fixed_length_matrix=2| (or 1) with it.
+\verb|bpm_filter_file| orbit (setting \verb|frequency_bpm_filter_file| is an error), and
+\verb|frequency_update_multiplier| is ignored.  Use \verb|fixed_length_matrix=2| (or 1) with it.
 
 \emph{Choosing the controller.}  The RF phase and the RF frequency are one physical knob, the
 RF phase seen by the beam, separated by an integration: a frequency offset held for one turn
 advances the cavity phase by $2\pi h\,\Delta f/f$.  Which actuator ``damps'' and which
 ``corrects DC'' is therefore set by the controller, not the actuator.  Derivative gain on the
-frequency (\verb|rf_Kd|) acts like proportional gain on the phase: it adds a damping term at the
+frequency (\verb|frequency_Kd|) acts like proportional gain on the phase: it adds a damping term at the
 synchrotron frequency.  Proportional gain on the frequency only shifts the synchrotron tune.
 Integral gain on the frequency gives the DC authority the phase lacks, but on its own it has no
 damping term and is unstable through the synchrotron resonance unless either that resonance is
-removed from its measurement (a one-synchrotron-period boxcar \verb|rf_bpm_filter_file|, separate
-loop only) or \verb|rf_Kd| is added.  With \verb|rf_Kd| the notch is unnecessary and higher
-\verb|rf_Ki| becomes usable; a frequency loop with \verb|rf_Ki| and \verb|rf_Kd| then covers
+removed from its measurement (a one-synchrotron-period boxcar \verb|frequency_bpm_filter_file|, separate
+loop only) or \verb|frequency_Kd| is added.  With \verb|frequency_Kd| the notch is unnecessary and higher
+\verb|frequency_Ki| becomes usable; a frequency loop with \verb|frequency_Ki| and \verb|frequency_Kd| then covers
 what the phase loop does as well as the DC.  In either mode the gains have the same meaning,
 so switching between modes does not require retuning.
 
 Select
 which cavities are driven with \verb|steering_element|, \verb|target="fast_orbit_feedback"|,
-\verb|item="FREQ"| on the desired \verb|RFCA| elements; if none are declared, every
-\verb|RFCA| in the beamline is used.  A finite-bandwidth frequency actuator (a power supply
+\verb|item="FREQ"| on the desired \verb|RFCA| or \verb|RFCW| elements (other element types are
+an error); if none are declared, every \verb|RFCA| in the beamline is used.  A finite-bandwidth frequency actuator (a power supply
 or synthesizer that cannot step its output instantly) is modeled with
-\verb|rf_frequency_filter_file|, which lags the applied common detuning turn-by-turn toward
+\verb|frequency_filter_file|, which lags the applied common detuning turn-by-turn toward
 each commanded setpoint; with a unit-DC-gain low-pass the held steady state is unchanged and
 only the transient is slowed.  The file is read only when \verb|include_rf_frequency| is set;
 setting it otherwise is ignored with a warning.
@@ -3432,7 +3618,7 @@ first-order damper---it damps the synchrotron transient quickly and, run proport
 (\verb|rf_phase_Ki=0|), leaves no DC energy change, so it does not fight a separate frequency
 loop.  Its useful range is near the synchrotron frequency; well below it a held phase offset
 simply lets the beam re-phase.  A frequency column (\verb|include_rf_frequency=2|) with
-\verb|rf_Kd| provides the same damping and adds DC authority, and replaces this column.  This matches real machines, where fast longitudinal damping of the rigid common
+\verb|frequency_Kd| provides the same damping and adds DC authority, and replaces this column.  This matches real machines, where fast longitudinal damping of the rigid common
 energy---which low-power bunch-by-bunch feedback cannot move---is done by phase modulation of
 the main RF.  Select the cavities with \verb|steering_element|, \verb|item="PHASE"|; if none
 are declared, every \verb|RFCA| is used.  The actuator drives each selected cavity's additive
@@ -3454,7 +3640,7 @@ frequency and phase
 channels are complementary (slow DC radial loop plus fast AC energy damper) and may be
 enabled together.  A finite-bandwidth phase shifter is modeled with
 \verb|rf_phase_filter_file|, which lags the applied cavity phase toward each commanded
-setpoint exactly as \verb|rf_frequency_filter_file| does for the detuning (unit-DC-gain
+setpoint exactly as \verb|frequency_filter_file| does for the detuning (unit-DC-gain
 low-pass leaves the steady state unchanged).  The file is read only when
 \verb|include_rf_phase| is set; setting it otherwise is ignored with a warning.
 
@@ -3507,12 +3693,12 @@ description below).
     double steering_Kp = 0;
     double steering_Ki = 1;
     double steering_Kd = 0;
-    double rf_Kp = 0;
-    double rf_Ki = 0;
-    double rf_Kd = 0;
+    double frequency_Kp = 0;
+    double frequency_Ki = 0;
+    double frequency_Kd = 0;
     double corrector_limit = 0;
-    double rf_frequency_limit = 0;
-    double rf_response_scale = 0;
+    double frequency_limit = 0;
+    double frequency_response_scale = 0;
     long anti_windup = 1;
     long reset_filters_each_step = 0;
     double bpm_noise = 0;
@@ -3524,15 +3710,19 @@ description below).
     double rf_phase_Ki = 0;
     double rf_phase_Kd = 0;
     double rf_phase_limit = 0;
+    long clamp_filter_at_limit = 0;
+    double corrector_resolution = 0;
+    double frequency_resolution = 0;
+    double rf_phase_resolution = 0;
     double rf_phase_response_scale = 0;
     long passes_between_updates = 0;
-    long rf_update_multiplier = 1;
+    long frequency_update_multiplier = 1;
     long subtract_dispersion = 0;
     STRING bpm_filter_file = NULL;
     STRING steering_filter_file = NULL;
     STRING rf_phase_filter_file = NULL;
-    STRING rf_frequency_filter_file = NULL;
-    STRING rf_bpm_filter_file = NULL;
+    STRING frequency_filter_file = NULL;
+    STRING frequency_bpm_filter_file = NULL;
     STRING output = NULL;
     long flush_interval = 100;
     long center_on_orbit = 0;
@@ -3643,16 +3833,16 @@ description below).
   integral, and derivative gains of the PID controller for the steering-corrector
   actuator class.  Pure integral action (\verb|steering_Ki| only) gives bounded
   zero-steady-state-error orbit correction.
-\item \verb|rf_Kp|, \verb|rf_Ki|, \verb|rf_Kd| --- PID gains for the RF-frequency actuator
+\item \verb|frequency_Kp|, \verb|frequency_Ki|, \verb|frequency_Kd| --- PID gains for the RF-frequency actuator
   class (used when \verb|include_rf_frequency| is 1 or 2, with the same meaning in both).  All
-  default to zero, so the RF loop is off until a gain is set.  \verb|rf_Kd| damps the
-  synchrotron oscillation and \verb|rf_Ki| corrects the low-frequency and DC energy error; see
+  default to zero, so the RF loop is off until a gain is set.  \verb|frequency_Kd| damps the
+  synchrotron oscillation and \verb|frequency_Ki| corrects the low-frequency and DC energy error; see
   ``Choosing the controller'' above.
 \item \verb|corrector_limit| --- Maximum allowed absolute value of a steering-corrector
   setpoint (0 = no limit).
-\item \verb|rf_frequency_limit| --- Maximum allowed absolute RF-frequency excursion from
+\item \verb|frequency_limit| --- Maximum allowed absolute RF-frequency excursion from
   the nominal frequency, in Hz (0 = no limit).
-\item \verb|rf_response_scale| --- Internal conditioning scale for an RF column of the fast
+\item \verb|frequency_response_scale| --- Internal conditioning scale for an RF column of the fast
   matrix in the joint SVD, i.e.\ the RF-phase column or the \verb|include_rf_frequency=2|
   frequency column (0 = automatic; the column is scaled so it carries weight comparable to the
   corrector columns).  This is a pure conditioning device and does not affect the applied
@@ -3665,7 +3855,7 @@ description below).
   monitor-noise amplitude, cutoff, and distribution (``gaussian'' or ``uniform'').
 \item \verb|include_rf_frequency| --- Enable the RF-frequency actuator (see above): $0$ off
   (default), $1$ as a separate loop with its own single-column matrix, update rate
-  (\verb|rf_update_multiplier|) and optional filter (\verb|rf_bpm_filter_file|), or $2$ as a
+  (\verb|frequency_update_multiplier|) and optional filter (\verb|frequency_bpm_filter_file|), or $2$ as a
   column of the fast matrix solved together with the correctors, in place of
   \verb|include_rf_phase|.  Requires \verb|twiss_output| with dispersion and momentum
   compaction available.
@@ -3686,6 +3876,45 @@ description below).
 \item \verb|rf_phase_limit| --- Maximum allowed absolute RF-phase command, in degrees
   (0 = no limit).  When the command saturates against this limit, integrator anti-windup
   back-calculation holds the accumulator (see \verb|anti_windup|).
+\item \verb|corrector_resolution|, \verb|frequency_resolution|, \verb|rf_phase_resolution| ---
+  Setpoint resolution of the steering correctors (rad), the RF frequency (Hz) and the RF phase
+  (degrees), modelling actuators that can only be set in discrete steps (0, the default, means no
+  rounding).  The controller computes every setpoint at full precision, and its integrators keep
+  full precision, but the value sent to an actuator is rounded so that its change from the
+  actuator's initial value is a whole number of steps: sent value = initial value $+ n\times$
+  resolution, with $n$ an integer.  If rounding would carry the value past the actuator's limit
+  (\verb|corrector_limit|, \verb|frequency_limit| or \verb|rf_phase_limit|), the nearest such value
+  within the limit is sent instead.  Because \verb|corrector_limit| applies to the absolute kick, a
+  corrector whose initial kick is outside the limit has its steps anchored outside it; if no step
+  then lands within the limit, the command stops with an error.  The rounded value is what passes through the actuator filter (\verb|steering_filter_file|,
+  \verb|frequency_filter_file|, \verb|rf_phase_filter_file|) and what the \verb|output| file
+  reports in \verb|DeltaFrf|, \verb|DeltaPhase|, \verb|MaxCorrX| and \verb|MaxCorrY|.  A
+  corrector declared with \verb|steering_element| (\verb|target="fast_orbit_feedback"|) uses that
+  command's \verb|resolution| when it is nonzero; \verb|corrector_resolution| applies, in both
+  planes, to every other corrector.  The RF frequency and RF phase actuators are each one value
+  shared by all their cavities, so their resolutions are set only here.
+
+  The resolutions and the limits must be finite and non-negative (0 means no resolution or no
+  limit; a negative value is an error), and every actuator's initial value must be finite.  The command also stops with an error if a resolution is
+  too fine to represent relative to the values it must step over (more than $2^{50}$ steps across
+  the actuator's initial value or limit); use 0 for no resolution or no limit instead of a
+  vanishingly small resolution or a huge limit.
+
+  The resolution and the limits apply to the \emph{commanded} (sent) value, before the actuator
+  filter.  When an actuator filter is used, its output---the value actually applied to the
+  element---is the filtered command and is not rounded to the resolution: a filter with overshoot
+  (or with a DC gain other than 1) can leave the applied value between resolution steps and, unless
+  \verb|clamp_filter_at_limit| is set, can carry it past the limit, transiently or, for a non-unit
+  DC gain, in the steady state.
+\item \verb|clamp_filter_at_limit| --- If 1, the output of each actuator filter
+  (\verb|steering_filter_file|, \verb|rf_phase_filter_file|, \verb|frequency_filter_file|) is held
+  within that actuator's limit (\verb|corrector_limit|, \verb|rf_phase_limit|,
+  \verb|frequency_limit|; no effect when the limit is 0), modelling an actuator that saturates.  The
+  filter's internal state is not altered.  The allowed range is widened, if needed, to include the
+  commanded value, so the clamp never moves the applied value past the command itself: in practice this matters only for a corrector whose initial kick exceeds \verb|corrector_limit|,
+  which keeps its initial kick until the loop's first update.  The default, 0, leaves the filter
+  output unclamped.  Has no effect on actuators without a filter, whose applied value is the
+  command itself.
 \item \verb|rf_phase_response_scale| --- Energy response scale for the phase actuator, in
   degrees of RF phase per unit momentum offset $\delta$.  When nonzero it is authoritative
   and used verbatim; \emph{its sign matters}---the wrong sign anti-damps the energy
@@ -3701,11 +3930,11 @@ description below).
   steering/phase updates.  This replaces the use of \verb|run_control|'s \verb|n_passes|, which
   this command ignores; the run stops with an error if \verb|passes_between_updates| is not set
   to a positive value.
-\item \verb|rf_update_multiplier| --- Integer $\ge 1$ (default 1): the slow RF-frequency loop is
-  updated once every \verb|rf_update_multiplier| fast iterations, so its interval is
-  $\verb|rf_update_multiplier|\times\verb|passes_between_updates|$ turns.  Use a value $>1$ to
+\item \verb|frequency_update_multiplier| --- Integer $\ge 1$ (default 1): the slow RF-frequency loop is
+  updated once every \verb|frequency_update_multiplier| fast iterations, so its interval is
+  $\verb|frequency_update_multiplier|\times\verb|passes_between_updates|$ turns.  Use a value $>1$ to
   run the fast steering loop at a short step while giving the RF-frequency loop a slow interval
-  long enough for its synchrotron-period filter (see \verb|rf_bpm_filter_file|).  Has no effect
+  long enough for its synchrotron-period filter (see \verb|frequency_bpm_filter_file|).  Has no effect
   unless \verb|include_rf_frequency=1| (it is ignored, with a warning, for
   \verb|include_rf_frequency=2|).
 \item \verb|subtract_dispersion| --- Controls whether the dispersion pattern is projected out
@@ -3727,7 +3956,7 @@ description below).
     run at the full feedback rate with no notch at the synchrotron frequency.  The combined loop
     can lose its phase margin at $f_s$ and go unstable, typically as an oscillation near the
     synchrotron period that grows from one feedback step to the next.  In one APS-U test with
-    \verb|steering_Ki|$=0.25$, \verb|rf_Ki|$=0.08$ and \verb|rf_Kd|$=4$ the beam was lost within
+    \verb|steering_Ki|$=0.25$, \verb|frequency_Ki|$=0.08$ and \verb|frequency_Kd|$=4$ the beam was lost within
     about 120 steps, whereas the same configuration with the default setting was stable.  If
     $-1$ is wanted with the frequency loop on, reduce the steering and RF gains and confirm
     stability over a full run.
@@ -3737,7 +3966,7 @@ description below).
     dispersive orbit.
   \end{itemize}
 \item \verb|bpm_filter_file|, \verb|steering_filter_file|, \verb|rf_phase_filter_file|,
-  \verb|rf_frequency_filter_file| --- Optional SDDS files giving the digital-filter
+  \verb|frequency_filter_file| --- Optional SDDS files giving the digital-filter
   (z-transform) coefficients for, respectively, the monitor readout and the step response of
   each of the three actuators: the steering correctors, the RF-phase knob, and the RF-frequency
   knob.  Each actuator filter is a separate file with its own filter state, modelling a
@@ -3745,11 +3974,11 @@ description below).
   low-pass leaves the steady state unchanged and lags only the transient.  \verb|steering_filter_file|
   applies one filter per steering corrector; \verb|rf_phase_filter_file| filters the RF-phase
   actuator (meaningful only when \verb|include_rf_phase| is nonzero); and
-  \verb|rf_frequency_filter_file| filters the RF-frequency actuator (meaningful only when
+  \verb|frequency_filter_file| filters the RF-frequency actuator (meaningful only when
   \verb|include_rf_frequency| is nonzero).  A filter file set without its actuator's enabling
   flag is ignored, with a warning.
 
-  Each filter file (including \verb|rf_bpm_filter_file| below) may contain \emph{several SDDS
+  Each filter file (including \verb|frequency_bpm_filter_file| below) may contain \emph{several SDDS
   pages}, in which case the pages form a \emph{cascade}: each page is one filter stage, the
   output of one stage is the input to the next, and the value returned is the last stage's
   output.  The net transfer function is the product $H(z)=\prod_k H_k(z)$ of the per-page
@@ -3757,7 +3986,7 @@ description below).
   two-pole roll-off while still leaving the steady state unchanged.  The number of
   coefficients (rows) may differ from one stage to the next.  A file with a single page is a
   single filter and behaves exactly as before.
-\item \verb|rf_bpm_filter_file| --- Optional SDDS file giving a \emph{separate} monitor-readout
+\item \verb|frequency_bpm_filter_file| --- Optional SDDS file giving a \emph{separate} monitor-readout
   filter used \emph{only} by the RF-frequency actuator (horizontal plane); it is meaningful only
   when \verb|include_rf_frequency=1|, and setting it otherwise stops the run with an error.  When unset (the default) the RF-frequency loop shares the \verb|bpm_filter_file| tick
   with the steering correctors and behavior is unchanged.  The two loops have opposite filtering
@@ -3765,14 +3994,14 @@ description below).
   necessarily passes the synchrotron line $f_s$ straight through, but the RF-frequency knob is an
   integrator acting on the dispersive signal $\eta_x\delta$ whose actuator variable (frequency)
   is the derivative of the physical one (phase), so it carries an extra pole and is only
-  marginally stable.  With \emph{integral-only} control (\verb|rf_Kd=0|), any residual $f_s$
-  content in its measurement destabilizes it at any gain --- lowering \verb|rf_Ki| only slows the
+  marginally stable.  With \emph{integral-only} control (\verb|frequency_Kd=0|), any residual $f_s$
+  content in its measurement destabilizes it at any gain --- lowering \verb|frequency_Ki| only slows the
   runaway, it does not stop it, so a shared filter cannot stabilize the combined loop.  Giving the
   frequency loop its own filter that averages over a synchrotron period (a one-synchrotron-period
   boxcar FIR nulls the $f_s$ line) lets it run stably while steering keeps its short filter.  The
-  alternative is derivative gain (\verb|rf_Kd|), which damps the resonance instead of hiding it;
+  alternative is derivative gain (\verb|frequency_Kd|), which damps the resonance instead of hiding it;
   the notch is then unnecessary, and the boxcar's half-period of delay no longer limits
-  \verb|rf_Ki|.  Internally the RF-frequency loop has its own
+  \verb|frequency_Ki|.  Internally the RF-frequency loop has its own
   single-column (dispersion-shaped) matrix and pseudo-inverse; its scalar PID error is taken
   from a solve on this separately-filtered horizontal BPM vector, while the fast steering matrix
   keeps using the \verb|bpm_filter_file| vector.
@@ -4494,30 +4723,48 @@ be set to zero  and the {\bf name} must be the exact name (no wild-card matching
 \item \verb|disable| --- If nonzero, the command is ignored.
 \item \verb|clear| --- If nonzero, all prior space charge insertions are deleted.
 \item \verb|element_prefix| --- Name under which the space charge kick will appear in the beamline.
-\item \verb|skip| --- If nonzero, the given number of insertion locations are skipped. 
-        If zero, only one space charge kick is inserted at the end of beamline. 
+\item \verb|skip| --- If zero, a single space charge kick is inserted at the end of the beamline;
+        a warning is issued if no element matches the \verb|name|/\verb|type| specification
+        (after applying \verb|exclude|). If positive, a kick is inserted after every \verb|skip|-th matching element;
+        in addition, if elements with nonzero length follow the last kick (or no kick is placed at all),
+        one more kick is inserted at the end of the beamline and a warning is issued. No kick is added
+        at the end if only zero-length elements follow the last kick.
 \item \verb|vertical|, \verb|horizontal|, \verb|longitudinal| --- If non-zero, then space charge is
 included in the plane in question. Longituidinal is not, in fact, supported at present; the \verb|LSCDRIFT|
 element can be used for this.
-\item \verb|nonlinear| --- If zero, use linear approximation, otherwise not. See details below.
-\item \verb|uniform_distribution| --- Used for bi-Gaussian distributed beam (coasting beam), i.e., beam that is
-  uniform in z but gaussian in x and y.
+\item \verb|nonlinear| --- If zero, use the linear approximation. Otherwise use the nonlinear transverse
+  Gaussian field, using its round-beam limit when $|\sigma_x-\sigma_y|/\sigma_x<10^{-6}$.
+  Both forms of the nonlinear kick use the integrated strength in each plane. See details below.
+\item \verb|uniform_distribution| --- Used for a coasting beam, i.e., beam that is uniform in z but Gaussian in x and y.
+  The longitudinal size used is the rms of the uniform distribution (full length $\sqrt{12}\sigma_z$). Ignored when
+  slicing is used.
 \item \verb|verbosity| --- Larger non-zero values request greater amounts of detail in printouts.
-\item \verb|averaging_factor| --- For nonlinear space charge mode only, this parameter allows applying an infinite-impulse-response 
-  (IIR) filter to the turn-by-turn beam size data in order to reduce the effects of noise. 
+\item \verb|averaging_factor| --- For nonlinear space charge mode only (values less than 1 are an error in linear
+  mode), this parameter allows applying an infinite-impulse-response
+  (IIR) filter to the turn-by-turn whole-bunch beam size data in order to reduce the effects of noise.
   A value of 1 means that only data from the present turn
   is used, while values approaching 0 will tend to use the initial beam sizes only.
-  In more detail, the effective rms beam size $\hat{\sigma}$ used in the calculation of the kicks for the $i^{th}$ turn is 
+  In more detail, the effective rms beam size $\hat{\sigma}$ used for the $i^{th}$ turn is
   \begin{equation}
-    \hat{\sigma}_i = f\sigma_i + (1-f) \hat{\sigma}_i,
+    \hat{\sigma}_i = f\sigma_i + (1-f) \hat{\sigma}_{i-1},
   \end{equation}
-  where $\sigma_i$ is the actual rms beam size.
+  where $\sigma_i$ is the actual rms beam size. The filter is applied separately at each \verb|SCMULT| element and for
+  each bunch. Unsliced kicks use the filtered whole-bunch sizes, including the bunch length. With slicing, measured
+  slice sizes are not filtered, but where a whole-bunch size is substituted for a slice (see \verb|slice_threshold|),
+  its filtered value is used. The space charge strength is integrated along the beamline using the actual (unfiltered)
+  whole-bunch beam sizes; for an unsliced kick, it is rescaled by the ratio
+  of the unfiltered to the filtered values of $\sigma_x(\sigma_x+\sigma_y)$ (horizontal) or $\sigma_y(\sigma_x+\sigma_y)$
+  (vertical) (see also \verb|slice_duration|). This normalizes the strength at the kick; it does not filter the beam
+  sizes along the drifts.
   N.B.: strictly speaking, simulations performed with $f\ne 1$ are invalid, as the effect of strong space charge could
   be understated. However, judicious use of this parameter may allow valid simulations with fewer particles.
   The user should vary the parameter to ensure that results are insenstive to the value.
 \item \verb|slice_duration| --- The length, in seconds, of slices into which to divide the beam for computations.
   Space charge kicks are computed slice-by-slice assuming each slice is independent and has a uniform longitudinal
-  distribution.
+  distribution. For both linear and nonlinear kicks, the space charge strength, which is integrated
+  along the beamline using unfiltered whole-bunch beam sizes, is scaled at each kick by the ratio of the unfiltered
+  whole-bunch values to the values used for the particle (slice values, after any substitution or interpolation) of
+  $\sigma_x(\sigma_x+\sigma_y)$ (horizontal) or $\sigma_y(\sigma_x+\sigma_y)$ (vertical).
 \item \verb|slice_threshold| --- The minimum number of particles in a slice, below which slice-based computations
   of the centroids and beam sizes will replaced with whole-beam values. If this value is too small, numerical
   instabilities may be encountered.
@@ -4531,7 +4778,16 @@ element can be used for this.
   regardless of whether values are given for the \verb|name| or \verb|type| fields.
 \item This element is not designed for space charge calculations in guns or linacs.  It is only intended for
   simulating space charge in rings. 
-\item This command can not work with concatenation-based matrix tracking.  
+\item The beam sizes used for the space charge strength are measured only after elements with nonzero length.
+  A zero-length element that changes the beam sizes (e.g., an \verb|EMATRIX| or \verb|MATR| with \verb|L=0|) is not
+  seen until the next element with length, whose strength is then computed with the sizes from before the
+  zero-length element. Place an \verb|SCMULT| right after such an element (e.g., using \verb|name|), or give it a
+  small nonzero length.
+\item The space charge model assumes a beam with nonzero, finite rms sizes in all three planes. No checks are made
+  for degenerate beams, such as a bunch with a single particle, a beam with zero size in some plane, or (when slicing)
+  slices with very few particles. Such cases can give infinite or undefined kicks and corrupt the particle
+  coordinates. When slicing, set \verb|slice_threshold| high enough that every slice used has several particles.
+\item This command can not work with concatenation-based matrix tracking.
 \item Some users use \verb|matched_to_cell| in the \verb|bunched_beam| command. 
   This will erase SCMULT assignments along the beamline. In this case, issue another \verb|twiss_output|
   command just before tracking.
@@ -4550,6 +4806,11 @@ The linear SC force is given by:
 \end{equation}
 where $K_{sc}=\frac{2Nr_e}{\gamma^3\beta^2}$,
 $L$ is the integrating length, $\sigma_{x,y,z}$ are rms beam size.
+These expressions are for constant beam sizes. In practice, the factor $L/(\sigma_x(\sigma_x+\sigma_y))$ (and its
+vertical counterpart) is replaced by an integral of $\beta_x/(\sigma_x(\sigma_x+\sigma_y))$ over the beamline since the
+previous kick, divided by the $\beta_x$ at the kick. The integral is approximated with the trapezoidal rule
+over each element, using only the beta functions and rms beam sizes at the element's ends; the sizes are the
+projected rms sizes, so they include contributions from dispersion and momentum spread.
 
 The non-linear SC force is given by:
 \[
@@ -4866,6 +5127,7 @@ during computations.
 \item type: setup command.
 \item function: assert a link between parameters of accelerator elements.
 \item sequence: must follow \verb|run_control| and \verb|link_control|.
+\item N.B.: the \verb|CHANGE_T| parameter of \verb|RFCA| and \verb|RFCW| elements can't be the target of a link, since the cavity that removes time must stay fixed during a tracking run; use \verb|alter_elements| to set it.
 \item Command syntax, including use of equations and subcommands, is discussed in \ref{sect:generalCommandSyntax}.
 \end{itemize}
 
@@ -5411,6 +5673,7 @@ the values are \verb|-1| if the matrix is not determined by tracking.
   lattice once per \verb|run_control| step, \verb|modulate_elements| updates the element on every
   turn, so it can represent a waveform or noise sequence that changes turn-to-turn.
 \item sequence: must follow \verb|run_setup|.
+\item N.B.: the \verb|CHANGE_T| parameter of \verb|RFCA| and \verb|RFCW| elements can't be modulated, since the cavity that removes time must stay fixed during a tracking run; use \verb|alter_elements| to set it.
 \item N.B.: if the ramped element is modeled with a matrix, a significant performance hit may be seen.
   It is best to use symplectic variants of the elements, since these don't invoke the matrix calculation.
   In particular, on the symplectic kick elements (e.g. \verb|KQUAD|, \verb|KSEXT|, \verb|CSBEND|)
@@ -6680,6 +6943,7 @@ equal, the range of the parameter is unlimited.
 \item type: setup command.
 \item function: define parameters for time-dependent ramping of elements
 \item sequence: must follow \verb|run_setup|.
+\item N.B.: the \verb|CHANGE_T| parameter of \verb|RFCA| and \verb|RFCW| elements can't be ramped, since the cavity that removes time must stay fixed during a tracking run; use \verb|alter_elements| to set it.
 \item N.B.: if the ramped element is modeled with a matrix, a significant performance hit may be seen.
   It is best to use symplectic variants of the elements, since these don't invoke the matrix calculation.
 \item Command syntax, including use of equations and subcommands, is discussed in \ref{sect:generalCommandSyntax}.
@@ -7102,7 +7366,7 @@ If random errors are defined, this is also the number of separate error ensemble
 \item \verb|n_indices| --- The number of looping indices for which to expect definitions in subsequent
   \verb|vary_element| commands.  If nonzero, then \verb|n_steps| is ignored.
 \item \verb|n_passes| --- The number of passes to make through the beamline per repetition.
-\item \verb|n_passes_fiducial| --- The number of passes to make through the beamline per repetition for the fiducial beam. If non-positive, use \verb|n_passes|.
+\item \verb|n_passes_fiducial| --- The number of passes to make through the beamline per repetition for the fiducial beam of \verb|&track| (see \verb|first_is_fiducial|). If non-positive, use \verb|n_passes|. It has no effect on other tracking, including that of other commands.
   For ring tracking, should probably always be set to 1.
 \item \verb|reset_rf_for_each_step| --- If nonzero, the rf phases are 
 established anew for each bunch tracked.  Should be zero to simulate
@@ -7660,8 +7924,9 @@ A literal ``\%s'' must be entered as ``\%\%s''.
     STRING element_type = NULL;
     STRING item = NULL;
     STRING plane = "h";
-    double tweek = 1e-3;
+    double tweek = 1e-6;
     double limit = 0;
+    double resolution = 0;
     long start_occurence = 0;
     long end_occurence = 0;
     long occurence_step = 1;
@@ -7670,6 +7935,7 @@ A literal ``\%s'' must be entered as ``\%\%s''.
     STRING after = NULL;
     STRING before = NULL;
     STRING target = "correct";
+    long verbose = 0;
 &end
 \end{verbatim}
 
@@ -7682,6 +7948,13 @@ A literal ``\%s'' must be entered as ``\%\%s''.
 \item \verb|plane| --- May be either ``h'' or ``v'', for horizontal or vertical correction.
 \item \verb|tweek| --- The amount by which to change the item to compute the steering strength.
 \item \verb|limit| --- The maximum allowed absolute value of the item.
+\item \verb|resolution| --- Used only with \verb|target="fast_orbit_feedback"|, for orbit
+ correctors: the setpoint resolution of the declared elements, in the units of \verb|item|.  The
+ value sent to each corrector is rounded so that its change from the initial value is a whole
+ number of steps; it overrides that command's \verb|corrector_resolution| for these elements when
+ nonzero.  See \verb|corrector_resolution| in \verb|fast_orbit_feedback|.  It is not allowed for the
+ RF items (\verb|FREQ|, \verb|PHASE|), whose resolutions are set by \verb|frequency_resolution| and
+ \verb|rf_phase_resolution|, and is ignored, with a warning, by the \verb|correct| command.
 \item \verb|start_occurence|, \verb|end_occurence| --- If nonzero, these give the starting and
  ending occurence numbers of elements that will be included. N.B.: if wildcards are used, occurence
  number counting is for each set of identically-named elements separately, rather than for the sequence
@@ -7697,8 +7970,11 @@ A literal ``\%s'' must be entered as ``\%\%s''.
  historical behavior).  Setting \verb|target="fast_orbit_feedback"| (or \verb|"fofb"|)
  instead routes the declaration to the \verb|fast_orbit_feedback| command's own,
  independent steering lists; see that command for details.  With this target, an
- \verb|item="FREQ"| declaration on an \verb|RFCA| cavity selects that cavity for the
+ \verb|item="FREQ"| declaration on an \verb|RFCA| or \verb|RFCW| cavity selects that cavity for the
  RF-frequency actuator rather than defining an orbit corrector.
+\item \verb|verbose| --- If nonzero, print the positions of the \verb|after| and \verb|before|
+ elements and each element added to the steering list.  If greater than 1, also print each element
+ checked and the reason any is skipped (type, occurrence number, or position).
 \end{itemize}
 
 %\begin{latexonly}
@@ -8368,10 +8644,7 @@ Similar to \verb|center_on_orbit|, but the initial centroids of the
 beam are preserved.  The beam is simply displaced by the closed orbit
 rather than being centered on it.
 \item \verb|offset_momentum_also| --- A flag indicating whether to also
-offset the beam momentum to the momentum of the closed orbit.  If the
-\verb|start_from_centroid| or \verb|start_from_dp_centroid| parameters are 
-used on the \verb|closed_orbit| command, this flag should be set to
-0; otherwise, one will offset the beam central momentum by its own value.
+offset the beam momentum to the momentum of the closed orbit.
 \item \verb|soft_failure| --- If there is an error during tracking (e.g.,
 a failure of orbit correction), continue to produce file output.  This
 creates essentially empty slots in the files corresponding to the failed
@@ -8460,13 +8733,17 @@ integers and $p$ is $x$ or $y$.  $A_q = (1 + \alpha_q) q^2/\beta_q$, with $q=x$ 
 \item \verb|turns| --- The number of turns to track.  If zero, then the concatenated matrix
         is used instead of tracking, and all other parameters of this command are irrelevant.  
         The matrix method doesn't work well with all lattices.  The order
-        of the concatenated matrix is given by the \verb|concat_order| control in 
+        of the concatenated matrix is given by the \verb|concat_order| control in
         \verb|twiss_output|.
+        When the twiss parameters are updated during tracking (e.g., because a magnet is modulated), this
+        tracking is not repeated: the values from before tracking are kept, since nothing in tracking uses them.
+        (The matrix method is repeated.)
 \item \verb|x0|, \verb|y0| --- The initial x and y amplitudes to use for determining the
         small-amplitude tunes.
 \item \verb|x1|, \verb|y1| --- The initial x and y amplitudes to user for determining the
         tune shifts.  These values should be small enough to ensure linearity in the tune
-        shift.  
+        shift.  They may be scaled during the computation (see \verb|scale_down_factor| below); each computation
+        starts again from the values given.  
 \item \verb|grid_size| --- Size of the grid of points in x and y.  
 \item \verb|lines_only| --- If nonzero, then instead of a full set of \verb|grid_size|$^2$
   particles, only two lines of particles with $x=0$ and/or $y=0$ are tracked.  In this
@@ -8491,10 +8768,19 @@ integers and $p$ is $x$ or $y$.  $A_q = (1 + \alpha_q) q^2/\beta_q$, with $q=x$ 
         has many lines.
 \item \verb|scale_down_factor|, \verb|scale_up_factor|, \verb|scale_down_limit|, 
         \verb|scale_up_limit|, \verb|scaling_iterations| --- These control automatic scaling
-        of the amplitudes.  If {\tt elegant} sees a tune shift larger than \verb|scale_down_limit|
-        it will decrease \verb|x0| (or \verb|y0|) by the factor \verb|scale_down_factor|. 
-        If  {\tt elegant} sees a tune shift smaller than \verb|scale_up_limit|
-        it will increase \verb|x0| (or \verb|y0|) by the factor \verb|scale_up_factor|. 
+        of the amplitudes \verb|x1| and \verb|y1| when tracking is used, separately for each plane.  The tune
+        change for a plane is the largest change of either tune, relative to the tunes at (\verb|x0|,
+        \verb|y0|), over the grid points with an amplitude in that plane.  If a particle is lost at one of those
+        points, or the tune change is larger than \verb|scale_down_limit|, {\tt elegant} divides \verb|x1| (or
+        \verb|y1|) by \verb|scale_down_factor| (which must be greater than 1) and repeats the computation.
+        If the tune change is smaller than \verb|scale_up_limit|, it multiplies \verb|x1| (or \verb|y1|) by
+        \verb|scale_up_factor| and repeats.  \verb|scale_up_factor=1| turns off scaling up; otherwise
+        \verb|scale_up_limit| must be less than \verb|scale_down_limit|.  The grid is computed at most
+        \verb|scaling_iterations| times, except that scaling down continues as long as needed (up to 30 times).
+        A plane that has been scaled down isn't scaled up again.  If scaling down would bring \verb|x1| (\verb|y1|)
+        to \verb|x0| (\verb|y0|) or below, or a particle is lost even at (\verb|x0|, \verb|y0|), the
+        computation stops with a warning.  Each computation (e.g., each step or optimization pass) starts again
+        from the values given. 
         Suggestion: if you find yourself playing with these values and the initial amplitudes
         in order to get reliable TSWA coefficients, try just using the tune spread.
 \item \verb|verbose| --- If nonzero, information about the progress of the algorithm is 
@@ -9626,7 +9912,7 @@ elegantto {\em inputfile} {\em outputfile}
             | -parmela[={\em quadAper(mm)},{\em sextAper(mm)},{\em p(GeV/c)}]
             | -sdds[={\em p(GeV/c)}] \
             | -cosy={\em quadAper(mm)},{\em sextAper(mm)},{\em p(MeV/c)} \
-            | -xorbit | -mad8 \}
+            | -xorbit | -mad8[={\em p(GeV/c)}] | -sad[={\em p(GeV/c)}] \}
  [-angle\_tolerance={\em value}] [-flip\_k\_signs] [-magnets={\em filename}]
  [-header={\em filename}] [-ender={\em filename}]
 }\end{flushleft}
@@ -9642,7 +9928,13 @@ elegantto {\em inputfile} {\em outputfile}
 \item {\bf -cosy} --- Provide data for the program COSY INFINITY.  This can take a little while
   as the program must figure out the Enge coefficients that correspond to the {\tt FINT} and
   {\tt HGAP} values for all the dipoles.  The user should test the output carefully.
-\item {\bf -mad8} --- Provide data for the program MAD8.
+\item {\bf -mad8[={\em p(GeV/c)}]} --- Provide data for the program MAD8.  Quadrupole and sextupole
+  strengths include {\tt FSE}, and strengths given with {\tt B} and {\tt BORE} are converted using the beam
+  momentum {\em p} (default 1 GeV/c).  A {\tt QUAD} or {\tt KQUAD} with {\tt LEFFECTIVE} different from
+  {\tt L} becomes a line of a drift, a quadrupole of length {\tt LEFFECTIVE}, and a drift, with the
+  original name, matching how {\tt elegant} tracks it.
+\item {\bf -sad[={\em p(GeV/c)}]} --- Provide data for the program SAD, with the same strength
+  conventions as {\bf -mad8}.
 \item {\bf -patricia} --- Provide data for the program PATRICIA.
 \item {\bf -patpet} --- Provide data for the program PATPET, a merging of the programs
         PATRICIA and PETROS.
