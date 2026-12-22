@@ -299,6 +299,16 @@ ifneq ($(CUDA_REQUESTED),)
   elegantto_SRC += gpu/gpu_stub.c gpu/gpu_cuda_runtime.cu
 endif
 
+# gcov build of the CPU code, for measuring what the regression suites reach
+# (elegantTestSuite/coverage). Set GCOV_PREFIX to separate runs.
+ifeq ($(COVERAGE),1)
+  OBJ_DIR := $(OBJ_DIR).coverage
+  BIN_DIR := $(BIN_DIR)-coverage
+  CFLAGS += --coverage
+  CXXFLAGS += --coverage
+  LDFLAGS += --coverage
+endif
+
 ifeq ($(MDEBUG),1)
   CFLAGS += -DMPI_DEBUG=1 $(OG_OPT_FLAG)
   CXXFLAGS += -DMPI_DEBUG=1 $(OG_OPT_FLAG)
@@ -343,7 +353,7 @@ endif
 
 CUSTOM_LINK_PRODUCTS += elegant elegantto sddssasefel ibsEmittance abrat trimda iirFilterTest
 BUILD_GENERATED += $(patsubst %.nl,$(OBJ_DIR)/%.h,$(wildcard *.nl))
-BUILD_CONFIG_VARIABLES += NVCC NVCCFLAGS NVCCDEPFLAGS CUDA_ARCH HAVE_CUDA HAVE_GPU GPU_VERIFY GPU_COVERAGE MDEBUG MPROFILE
+BUILD_CONFIG_VARIABLES += NVCC NVCCFLAGS NVCCDEPFLAGS CUDA_ARCH HAVE_CUDA HAVE_GPU GPU_VERIFY GPU_COVERAGE MDEBUG MPROFILE COVERAGE
 ifneq ($(CUDA_REQUESTED),)
 INSTALL_PROGRAMS = $(filter-out $(OBJ_DIR)/elegant$(EXEEXT),$(FULLPROD))
 endif
