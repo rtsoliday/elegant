@@ -13,6 +13,8 @@
  */
 #include "mdb.h"
 #include "track.h"
+#include "rfcaLinearGain.h"
+#include <float.h>
 #include "matlib.h"
 
 void InitializeCWiggler(CWIGGLER *cwiggler, char *name);
@@ -1210,6 +1212,23 @@ VMATRIX *solenoid_matrix(double length, double ks, long max_order) {
   return (M);
 }
 
+/* K1 and K2 to pass to bend_matrix() for a CSBEND.  bend_matrix() scales K1 by 1+FSE+FSE_QUADRUPOLE and K2 by
+ * 1+FSE, and the dipole field by 1+FSE+fseDipoleTotal, where fseDipoleTotal is FSE_DIPOLE plus any FSE correction.
+ * K1/K2 (or B1/B2) are independent strengths, so they are passed unchanged.  F1/F2 are fractions of the main field
+ * at XREFERENCE, so their contributions are pre-multiplied so that they come out scaled by the dipole field, as in
+ * tracking.  The ratios are exactly 1 when FSE_DIPOLE, FSE_QUADRUPOLE, and the correction are zero. */
+static void csbendMatrixStrengths(CSBEND *csbend, double fseDipoleTotal, double *K1, double *K2) {
+  *K1 = csbend->use_bn ? csbend->b1 * csbend->angle / csbend->length : csbend->k1;
+  *K2 = csbend->use_bn ? csbend->b2 / (csbend->length / csbend->angle) : csbend->k2;
+  if (csbend->xReference > 0) {
+    double mainField = 1 + csbend->fse + fseDipoleTotal;
+    *K1 += csbend->f1 * csbend->angle / csbend->length / csbend->xReference *
+      (mainField / (1 + csbend->fse + csbend->fseQuadrupole));
+    *K2 += 2 * csbend->f2 * csbend->angle / csbend->length / sqr(csbend->xReference) *
+      (mainField / (1 + csbend->fse));
+  }
+}
+
 VMATRIX *compute_matrix(
   ELEMENT_LIST *elem,
   RUN *run,
@@ -1646,8 +1665,6 @@ VMATRIX *compute_matrix(
     break;
   case T_KQUAD:
     kquad = (KQUAD *)elem->p_elem;
-    if (kquad->bore)
-      kquad->k1 = kquad->B / kquad->bore * (particleCharge / (particleMass * c_mks * elem->Pref_input));
     if (kquad->nSlices < 1)
       bombElegant("n_slices must be > 0 for KQUAD element", NULL);
     readErrorMultipoleData(&(kquad->systematicMultipoleData),
@@ -1657,7 +1674,9 @@ VMATRIX *compute_matrix(
     readErrorMultipoleData(&(kquad->steeringMultipoleData),
                            kquad->steering_multipoles, 1);
     if (kquad->trackingBasedMatrix <= 0) {
-      elem->matrix = quadrupole_matrix(kquad->k1, kquad->length,
+      /* B/BORE takes precedence over K1 when BORE is nonzero.  Don't store the result in kquad->k1:
+       * the stored K1 must keep the user's value.  FSE is applied inside quadrupole_matrix(). */
+      elem->matrix = quadrupole_matrix(kquadK1(kquad, elem->Pref_input), kquad->length,
                                        (run->default_order ? run->default_order : 1),
                                        kquad->fse, kquad->xkick * kquad->xKickCalibration, kquad->ykick * kquad->yKickCalibration,
                                        kquad->edge1Linear ? kquad->edge1_effects : 0,
@@ -1804,19 +1823,22 @@ VMATRIX *compute_matrix(
       elem->matrix = determineMatrixHigherOrder(run, elem, NULL, NULL, MIN(run->default_order, csbend->trackingMatrix));
     } else {
       long edgeOrder;
+      double K1, K2, fseDipoleTotal;
       edgeOrder = csbend->edge_order;
       if (csbend->edge_effects[csbend->e1Index] > 2 || csbend->edge_effects[csbend->e2Index] > 2)
         edgeOrder = 2;
+      /* The FSE correction only adjusts the dipole field, which is how bend_matrix() treats FSE_DIPOLE */
+      fseDipoleTotal = csbend->fseDipole + (csbend->fseCorrection ? csbend->fseCorrectionValue : 0);
+      csbendMatrixStrengths(csbend, fseDipoleTotal, &K1, &K2);
       elem->matrix = bend_matrix(csbend->length, csbend->angle, csbend->e[csbend->e1Index], csbend->e[csbend->e2Index],
                                  csbend->h[csbend->e1Index], csbend->h[csbend->e2Index],
-                                 (csbend->use_bn ? csbend->b1 * csbend->angle / csbend->length : csbend->k1) + (csbend->xReference > 0 ? csbend->f1 * csbend->angle / csbend->length / csbend->xReference : 0),
-                                 (csbend->use_bn ? csbend->b2 / (csbend->length / csbend->angle) : csbend->k2) + (csbend->xReference > 0 ? 2 * csbend->f2 * csbend->angle / csbend->length / sqr(csbend->xReference) : 0),
+                                 K1, K2,
                                  csbend->malignMethod == 0 ? csbend->tilt : 0.0,
                                  csbend->fint[csbend->e1Index] >= 0 ? csbend->fint[csbend->e1Index] : csbend->fintBoth,
                                  csbend->fint[csbend->e2Index] >= 0 ? csbend->fint[csbend->e2Index] : csbend->fintBoth,
                                  csbend->hgap * 2,
-                                 csbend->fse + (csbend->fseCorrection ? csbend->fseCorrectionValue : 0),
-                                 csbend->fseDipole, csbend->fseQuadrupole,
+                                 csbend->fse,
+                                 fseDipoleTotal, csbend->fseQuadrupole,
                                  csbend->malignMethod == 0 ? csbend->etilt * csbend->etiltSign : 0.0,
                                  csbend->nonlinear ? 2 : (run->default_order ? run->default_order : 1),
                                  edgeOrder, csbend->edgeFlags, 0,
@@ -2154,21 +2176,59 @@ void set_up_watch_point(WATCH *watch, RUN *run, long occurence, char *previousEl
   watch->count = 0;
   watch->flushSample = -1;
   if (watch->autoReference && eptr) {
-    double fmax = -DBL_MAX, f;
-    while (eptr) {
-      f = -1;
-      if (eptr->type == T_RFCA) {
-        f = ((RFCA *)eptr->p_elem)->freq;
-      } else if (eptr->type == T_RFCW) {
-        f = ((RFCW *)eptr->p_elem)->freq;
+    /* Reference frequency that defines the bucket centers: the CHANGE_T cavity's frequency if there is one;
+     * otherwise that of the active cavity (FREQ>0, VOLT!=0, not skipped via &ignore_elements) with the
+     * largest |VOLT|, i.e., the cavity that makes the buckets; if no cavity has voltage, the highest FREQ
+     * (the old rule, kept for backward compatibility, with a warning).  (Previously the highest FREQ of any
+     * RFCA/RFCW was taken, which picked up non-harmonic cavities and idle ones left at the default FREQ.)
+     * Rounding to a harmonic of this frequency would give the same reference, so harmonics aren't preferred. */
+    ELEMENT_LIST *ref = NULL, *producer, *highest = NULL;
+    double vmax = 0, fmax = 0, f, v;
+    const char *why = NULL;
+    if ((producer = getChangeTProducer())) {
+      ref = producer;
+      why = "CHANGE_T cavity";
+    } else {
+      for (; eptr; eptr = eptr->succ) {
+        if (eptr->ignore)
+          continue;
+        if (eptr->type == T_RFCA) {
+          f = ((RFCA *)eptr->p_elem)->freq;
+          v = ((RFCA *)eptr->p_elem)->volt;
+        } else if (eptr->type == T_RFCW) {
+          f = ((RFCW *)eptr->p_elem)->freq;
+          v = ((RFCW *)eptr->p_elem)->volt;
+        } else
+          continue;
+        if (f > 0 && fabs(v) > vmax) {
+          vmax = fabs(v);
+          ref = eptr;
+        }
+        if (f > fmax) {
+          fmax = f;
+          highest = eptr;
+        }
       }
-      if (f > fmax)
-        fmax = f;
-      eptr = eptr->succ;
+      why = "largest-voltage cavity";
+      if (!ref && highest) {
+        /* No cavity has voltage: for backward compatibility, fall back to the old choice (highest FREQ) */
+        char buffer[1024];
+        ref = highest;
+        why = "highest-frequency cavity, none has voltage";
+        snprintf(buffer, 1024, "No RFCA/RFCW has nonzero VOLT (or CHANGE_T), so the highest frequency, that of %s, is used for WATCH file %s. "
+                 "This may not correspond to the bucket spacing.", highest->name, watch->filename);
+        printWarning("WATCH AUTO_REFERENCE fell back to the highest-frequency cavity", buffer);
+      }
     }
-    printf("Using frequency %21.15e Hz for rf reference for WATCH file %s\n",
-           fmax, watch->filename);
-    watch->referenceFrequency = fmax;
+    if (ref) {
+      watch->referenceFrequency = ref->type == T_RFCA ? ((RFCA *)ref->p_elem)->freq : ((RFCW *)ref->p_elem)->freq;
+      printf("Using frequency %21.15e Hz of %s#%ld (%s) for rf reference for WATCH file %s\n",
+             watch->referenceFrequency, ref->name, ref->occurence, why, watch->filename);
+    } else {
+      watch->referenceFrequency = -1;
+      printWarning("WATCH AUTO_REFERENCE found no rf cavity",
+                   "No RFCA/RFCW with FREQ>0 is present, so no reference frequency is used.");
+    }
   }
   if (watch->start_pass < i_pass)
     /* Need this for WATCH points on branches that don't get executed on pass 0 */
@@ -2451,16 +2511,523 @@ VMATRIX *stray_field_matrix(double length, double *lB, double *gB, double theta,
   return (M);
 }
 
+/* sinc(u) = sin(u)/u and its first two derivatives (see rfcaLinearGain.h), used by the generated RFCA matrix */
+double rfcaSincDerivative(double u, long m) {
+  if (m < 0 || m > 2)
+    bombElegant("rfcaSincDerivative: order > 2 not supported", NULL);
+  return rfcaLgSinc(u, m);
+}
+static double rfcaSinc0(double u) { return rfcaLgSinc(u, 0); }
+static double rfcaSinc1(double u) { return rfcaLgSinc(u, 1); }
+static double rfcaSinc2(double u) { return rfcaLgSinc(u, 2); }
+static double rfcaCsc(double x) { return 1 / sin(x); }
+static double rfcaCot(double x) { return 1 / tan(x); }
+
+/* Slip rate of a particle in the linear-energy-gain cavity model (see rfcaLinearGain.h) */
+long rfcaSolveSlipRate(double G0, double Pz0, double pt2, double dGMax, double psi, double L,
+                       double k, double iBw, double *kappa) {
+  return rfcaLgSolveSlipRate(G0, Pz0, pt2, dGMax, psi, L, k, iBw, 0, kappa);
+}
+
+/* Inverse focal length of the exit lens of the linear-gain model (see rfcaLgTrackParticle) for an
+ * on-axis particle with entrance momentum P and entrance phase psi. */
+static double rfcaExitLensStrength(double P, double dGMax, double psi, double L, double k, double iBw) {
+  double G0 = sqrt(P * P + 1), kap = 0, u, G1;
+  if (rfcaSolveSlipRate(G0, P, 0.0, dGMax, psi, L, k, iBw, &kap) != 1)
+    bombElegant("RFCA matrix: failed to solve for the phase-slip rate (end focus)", NULL);
+  u = kap * L / 2;
+  G1 = G0 + dGMax * rfcaSinc0(u) * sin(psi + u);
+  return -dGMax * sin(psi + 2 * u) / (2 * G1 * L);
+}
+
+/* Derivatives a = d(1/f)/ds and b = d(1/f)/d(delta) of an end lens's inverse focal length, in the
+ * coordinates at that end, for the second-order edge matrices.  phi0 is the reference entrance phase;
+ * the phase advances with s as k*s/beta0.  For the exit lens (end=1), the strength depends on the
+ * particle's entrance phase and momentum (through its slip rate and final energy); the entrance
+ * derivatives are found by central differences and mapped to exit coordinates with the inverse of
+ * the body's longitudinal block R (rows/columns 4,5; delta at the exit is relative to the exit
+ * reference momentum, as in R). */
+static void rfcaEdgeLensDerivatives(long end, double P0, double dGMax, double phi0, double L, double k,
+                                    double iBw, double **R, double *a, double *b) {
+  double gamma0 = sqrt(P0 * P0 + 1), beta0 = P0 / gamma0;
+  if (end == 0) {
+    double invF = dGMax * sin(phi0) / (2 * gamma0 * L);
+    *a = dGMax * cos(phi0) * (k / beta0) / (2 * gamma0 * L);
+    *b = -invF * beta0 * beta0; /* d(1/gamma)/d(delta) = -beta^2/gamma */
+  } else {
+    double h = 1e-5, cs, cd, det, ai00, ai01, ai10, ai11;
+    cs = (rfcaExitLensStrength(P0, dGMax, phi0 + h, L, k, iBw) -
+          rfcaExitLensStrength(P0, dGMax, phi0 - h, L, k, iBw)) / (2 * h) * (k / beta0);
+    cd = (rfcaExitLensStrength(P0 * (1 + h), dGMax, phi0, L, k, iBw) -
+          rfcaExitLensStrength(P0 * (1 - h), dGMax, phi0, L, k, iBw)) / (2 * h);
+    det = R[4][4] * R[5][5] - R[4][5] * R[5][4];
+    if (det == 0)
+      bombElegant("RFCA matrix: singular longitudinal matrix (end focus)", NULL);
+    ai00 = R[5][5] / det;
+    ai01 = -R[4][5] / det;
+    ai10 = -R[5][4] / det;
+    ai11 = R[4][4] / det;
+    *a = cs * ai00 + cd * ai10;
+    *b = cs * ai01 + cd * ai11;
+  }
+}
+
+/* Solve for the reference particle's slip rate kappa */
+static double rfcaSolveKappa(double P0, double dGMax, double phi0, double L, double k, double iBw) {
+  double kap = 0;
+  switch (rfcaSolveSlipRate(sqrt(P0 * P0 + 1), P0, 0.0, dGMax, phi0, L, k, iBw, &kap)) {
+  case 1:
+    break;
+  case 0:
+    bombElegant("RFCA matrix: reference particle is stopped by the cavity", NULL);
+    break;
+  default:
+    bombElegant("RFCA matrix: failed to solve for the phase-slip rate", NULL);
+    break;
+  }
+  return kap;
+}
+
+/* Second-order matrix for an rf cavity whose energy gain is linear in z.
+ * Generated by ~/mathematica/elegant/linac/linacC.m from the model in linac.m (see doc/rfca.tex).
+ * Each particle's phase is set by its arrival time at the entrance and slips linearly at the rate
+ * kappa = k*(cT/L - iBw), where cT is the particle's time of flight (times c) through the cavity,
+ * i.e., kappa is set by its average speed, and iBw = 1/beta_wave (1 for the default traveling
+ * wave at c, 0 for STANDING_WAVE=1).  The gain rate is averaged over the slip, so the reference
+ * particle gains dGMax*sinc(kappa L/2)*sin(phi0 + kappa L/2).  Because cT depends on the gain,
+ * kappa is implicit; its reference value kap0 comes from rfcaSolveKappa().  The time of flight and
+ * the transverse motion are integrated exactly for the linear energy profile, with x'=px/pz.
+ * Inputs: P00 = entrance central momentum (beta*gamma), dGMax = q*V/(m c^2), phi0 = PHASE (rad),
+ * L = length (m), k = omega/c (1/m), kap0.  Outputs: *dgamma (reference energy gain), C[4], R,
+ * and T (if order>1), with delta relative to the exit reference momentum.
+ */
+static void rfcaLinearGainMatrix(double P00, double dGMax, double phi0, double L, double k, double iBw,
+                                 double kap0, long order, double *dgamma, double *C, double **R, double ***T) {
+  /* Generated by linacC.m from linac.m (2026-12-08). Do not edit by hand. */
+  {
+    double kapD000010, kapD000001;
+    double k1, k2, k3, k4, k5, k6, k9, k7, k10, k12, k13, k14, k15, k16, k19, k20, k8, k21, k22, k23, k24, k25, k26, k27, k28, k29, k30, k31, k32, k33, k34, k35, k36, k37, k38, k39, k40, k41, k42, k43, k44, k45, k47;
+    k1 = pow(k,2);
+    k2 = 1/P00;
+    k3 = pow(P00,2);
+    k4 = 1 + k3;
+    k5 = sqrt(k4);
+    k6 = (kap0*L)/2.;
+    k9 = rfcaSinc0(k6);
+    k7 = phi0 + k6;
+    k10 = sin(k7);
+    k12 = dGMax*k10*k9;
+    k13 = k12 + k5;
+    k14 = pow(k13,2);
+    k15 = -1 + k14;
+    k16 = sqrt(k15);
+    k19 = P00*k3;
+    k20 = 4*k19;
+    k8 = cos(k7);
+    k21 = 2*dGMax*k*L*k8*k9;
+    k22 = dGMax*k*L*k3*k8*k9;
+    k23 = 8*dGMax*P00*k10*k5*k9;
+    k24 = rfcaSinc1(k6);
+    k25 = 2*dGMax*k*L*k10*k24;
+    k26 = dGMax*k*L*k10*k24*k3;
+    k27 = pow(dGMax,2);
+    k28 = pow(k9,2);
+    k29 = pow(k10,2);
+    k30 = 4*P00*k27*k28*k29;
+    k31 = k*L*k24*k27*k29*k5*k9;
+    k32 = 4*k16*k3;
+    k33 = -(dGMax*k*L*P00*k16*k8*k9);
+    k34 = -(dGMax*k*L*P00*k10*k16*k24);
+    k35 = 2*k16*k27*k28*k29;
+    k36 = k15*k4;
+    k37 = sqrt(k36);
+    k38 = 4*dGMax*k10*k37*k9;
+    k39 = kap0*L;
+    k40 = 2*phi0;
+    k41 = k39 + k40;
+    k42 = sin(k41);
+    k43 = (k*L*k27*k28*k42*k5)/2.;
+    k44 = k20 + k21 + k22 + k23 + k25 + k26 + k30 + k31 + k32 + k33 + k34 + k35 + k38 + k43;
+    k45 = 1/k44;
+    k47 = 1/k5;
+    kapD000010 = -2*dGMax*k1*k2*k45*k5*k8*k9*(2 - P00*k16 + k3 + dGMax*k10*k5*k9);
+    kapD000001 = 2*k*P00*k45*k47*(-2*P00 - 2*k16 + P00*k27*k28*k29 - dGMax*k10*k37*k9 + dGMax*P00*k10*k5*k9);
+    double q1, q6, q7, q8, q2, q3, q4, q5, q9, q10, q13, q14, q15, q16, q17, q18, q20, q24, q21, q30, q22, q23, q25, q26, q27, q28, q29, q31, q11, q12, q33, q42, q32, q34, q35, q36, q37, q38, q39, q40, q45, q46, q52, q53, q54, q55, q56, q68;
+    q1 = (kap0*L)/2.;
+    q6 = pow(P00,2);
+    q7 = 1 + q6;
+    q8 = sqrt(q7);
+    q2 = rfcaSinc0(q1);
+    q3 = phi0 + q1;
+    q4 = sin(q3);
+    q5 = dGMax*q2*q4;
+    q9 = q5 + q8;
+    q10 = 1/q9;
+    q13 = pow(q9,2);
+    q14 = -1 + q13;
+    q15 = sqrt(q14);
+    q16 = sqrt(q6);
+    q17 = q15 + q16;
+    q18 = 1/q17;
+    q20 = 1/dGMax;
+    q24 = 1/q2;
+    q21 = rfcaCsc(q3);
+    q30 = 1/q15;
+    q22 = q16 + q8;
+    q23 = log(q22);
+    q25 = -(L*P00*q20*q21*q23*q24);
+    q26 = q15 + q5 + q8;
+    q27 = log(q26);
+    q28 = L*P00*q20*q21*q24*q27;
+    q29 = q25 + q28;
+    q31 = P00*q30;
+    q11 = 2*q8;
+    q12 = q11 + q5;
+    q33 = 1/P00;
+    q42 = 1/q13;
+    q32 = (kapD000010*L)/2.;
+    q34 = k*q33*q8;
+    q35 = q32 + q34;
+    q36 = cos(q3);
+    q37 = dGMax*q2*q35*q36;
+    q38 = rfcaSinc1(q1);
+    q39 = (dGMax*kapD000010*L*q38*q4)/2.;
+    q40 = q37 + q39;
+    q45 = pow(q17,2);
+    q46 = 1/q45;
+    q52 = 1/q8;
+    q53 = q52*q6;
+    q54 = (dGMax*kapD000001*L*q2*q36)/2.;
+    q55 = (dGMax*kapD000001*L*q38*q4)/2.;
+    q56 = q53 + q54 + q55;
+    q68 = 1/q14;
+    *dgamma = q5;
+    C[4] = L*q10*q12*q15*q18;
+    R[0][0] = 1;
+    R[0][1] = q29;
+    R[1][1] = q31;
+    R[2][2] = 1;
+    R[2][3] = q29;
+    R[3][3] = q31;
+    R[4][4] = L*q12*q18*q30*q40 - L*q12*q15*q18*q40*q42 + q10*q15*(L*q18*q40 + q33*q8 - L*q12*q30*q40*q46*q9);
+    R[4][5] = L*q12*q18*q30*q56 - L*q12*q15*q18*q42*q56 + q10*q15*(L*q18*(q54 + q55 + 2*q52*q6) - L*q12*q46*(q16 + q30*q56*q9));
+    R[5][4] = q40*q68*q9;
+    R[5][5] = q56*q68*q9;
+    if (order > 1) {
+      double kapD020000, kapD000200, kapD000020, kapD000011, kapD000002;
+      double u1, u2, u3, u5, u6, u7, u8, u9, u11, u12, u13, u14, u15, u16, u17, u4, u10, u19, u22, u23, u24, u25, u26, u27, u28, u29, u30, u18, u20, u21, u31, u32, u33, u34, u35, u36, u37, u38, u39, u40, u41, u42, u44, u45, u48, u50, u51, u52, u61, u62, u63, u64, u65, u70, u66, u67, u90, u92, u94, u95, u96, u99, u78, u79;
+      u1 = pow(P00,2);
+      u2 = 1 + u1;
+      u3 = sqrt(u2);
+      u5 = (kap0*L)/2.;
+      u6 = rfcaSinc0(u5);
+      u7 = phi0 + u5;
+      u8 = sin(u7);
+      u9 = dGMax*u6*u8;
+      u11 = u3 + u9;
+      u12 = pow(u11,2);
+      u13 = -1 + u12;
+      u14 = sqrt(u13);
+      u15 = P00 + u14;
+      u16 = pow(u15,2);
+      u17 = 1/u16;
+      u4 = 2*u3;
+      u10 = u4 + u9;
+      u19 = 1/u14;
+      u22 = cos(u7);
+      u23 = (dGMax*k*L*u10*u11*u17*u19*u22*u6)/2.;
+      u24 = rfcaSinc1(u5);
+      u25 = (dGMax*k*L*u10*u11*u17*u19*u24*u8)/2.;
+      u26 = 1/u15;
+      u27 = -0.5*(dGMax*k*L*u22*u26*u6);
+      u28 = -0.5*(dGMax*k*L*u24*u26*u8);
+      u29 = 1 + u23 + u25 + u27 + u28;
+      u30 = 1/u29;
+      u18 = k*P00*u10*u17;
+      u20 = k*u1*u10*u17*u19;
+      u21 = u18 + u20;
+      u31 = u21*u30;
+      u32 = (kapD000010*L)/2.;
+      u33 = 1/P00;
+      u34 = k*u3*u33;
+      u35 = u32 + u34;
+      u36 = dGMax*u22*u35*u6;
+      u37 = (dGMax*kapD000010*L*u24*u8)/2.;
+      u38 = u36 + u37;
+      u39 = pow(u38,2);
+      u40 = 1/u13;
+      u41 = u15*u16;
+      u42 = 1/u41;
+      u44 = u13*u14;
+      u45 = 1/u44;
+      u48 = pow(u35,2);
+      u50 = pow(kapD000010,2);
+      u51 = pow(L,2);
+      u52 = rfcaSinc2(u5);
+      u61 = 1/u3;
+      u62 = u1*u61;
+      u63 = (dGMax*kapD000001*L*u22*u6)/2.;
+      u64 = (dGMax*kapD000001*L*u24*u8)/2.;
+      u65 = u62 + u63 + u64;
+      u70 = pow(k,2);
+      u66 = u11*u19*u65;
+      u67 = P00 + u66;
+      u90 = pow(u67,2);
+      u92 = pow(u65,2);
+      u94 = pow(u1,2);
+      u95 = u2*u3;
+      u96 = 1/u95;
+      u99 = pow(kapD000001,2);
+      u78 = 2*u1*u61;
+      u79 = u63 + u64 + u78;
+      kapD020000 = u31;
+      kapD000200 = u31;
+      kapD000020 = u30*(-(dGMax*k*kapD000010*L*u10*u11*u17*u19*u22*u24*u35) + dGMax*k*kapD000010*L*u22*u24*u26*u35 - k*u10*u17*u19*u39 - 2*k*u11*u17*u19*u39 + 2*k*u10*u12*u39*u40*u42 + k*u10*u12*u17*u39*u45 - (dGMax*k*u10*u11*u17*u19*u50*u51*u52*u8)/4. + (dGMax*k*u26*u50*u51*u52*u8)/4. + dGMax*k*u10*u11*u17*u19*u48*u6*u8 - dGMax*k*u26*u48*u6*u8);
+      kapD000011 = u30*(-0.5*(dGMax*k*kapD000001*L*u10*u11*u17*u19*u22*u24*u35) + (dGMax*k*kapD000001*L*u22*u24*u26*u35)/2. - (dGMax*k*kapD000001*kapD000010*u10*u11*u17*u19*u22*u24*u51)/4. + (dGMax*k*kapD000001*kapD000010*u22*u24*u26*u51)/4. - k*u10*u17*u19*u38*u65 + k*u10*u12*u17*u38*u45*u65 - k*u17*u38*u67 + 2*k*u10*u11*u19*u38*u42*u67 + dGMax*u10*u11*u17*u19*u22*u3*u33*u6*u70 - dGMax*u22*u26*u3*u33*u6*u70 - dGMax*P00*u10*u11*u17*u19*u22*u6*u61*u70 + dGMax*P00*u22*u26*u6*u61*u70 - k*u11*u17*u19*u38*u79 - (dGMax*k*kapD000001*kapD000010*u10*u11*u17*u19*u51*u52*u8)/4. + (dGMax*k*kapD000001*kapD000010*u26*u51*u52*u8)/4. + (dGMax*k*kapD000001*L*u10*u11*u17*u19*u35*u6*u8)/2. - (dGMax*k*kapD000001*L*u26*u35*u6*u8)/2.);
+      kapD000002 = u30*(-(k*u1*u10*u11*u17*u19*u61) + 2*k*u1*u26*u61 - 2*k*u17*u67*u79 + 2*k*u10*u42*u90 - k*u10*u17*u19*u92 + k*u10*u12*u17*u45*u92 + k*u10*u11*u17*u19*u94*u96 - 2*k*u26*u94*u96 - (dGMax*k*u10*u11*u17*u19*u22*u24*u51*u99)/2. + (dGMax*k*u22*u24*u26*u51*u99)/2. - (dGMax*k*u10*u11*u17*u19*u51*u52*u8*u99)/4. + (dGMax*k*u26*u51*u52*u8*u99)/4. + (dGMax*k*u10*u11*u17*u19*u51*u6*u8*u99)/4. - (dGMax*k*u26*u51*u6*u8*u99)/4.);
+      double t1, t3, t4, t5, t6, t9, t10, t13, t16, t17, t2, t7, t8, t11, t12, t19, t20, t21, t22, t23, t24, t28, t14, t15, t29, t30, t25, t26, t31, t34, t35, t36, t38, t41, t44, t47, t45, t55, t56, t37, t62, t63, t57, t18, t27, t32, t33, t39, t40, t42, t43, t46, t48, t49, t50, t51, t52, t53, t54, t58, t59, t60, t61, t64, t65, t66, t67, t73, t74, t76, t68, t69, t70, t71, t72, t78, t80, t81, t93, t94, t95, t82, t83, t108, t113, t116, t121, t122, t111, t112, t114, t115, t117, t118, t119, t125, t126, t127, t128, t131, t132, t133, t146, t147, t148, t149, t150, t151, t152, t153, t154, t155, t156, t160, t161, t162, t163, t164, t165, t186, t189, t190, t191, t194, t192, t193, t195, t196, t197, t198, t199, t205, t211, t212, t227, t228;
+      t1 = 1/dGMax;
+      t3 = 1/P00;
+      t4 = pow(P00,2);
+      t5 = 1 + t4;
+      t6 = sqrt(t5);
+      t9 = (kap0*L)/2.;
+      t10 = phi0 + t9;
+      t13 = sqrt(t4);
+      t16 = rfcaSinc0(t9);
+      t17 = 1/t16;
+      t2 = (kapD000010*L)/2.;
+      t7 = k*t3*t6;
+      t8 = t2 + t7;
+      t11 = rfcaCot(t10);
+      t12 = rfcaCsc(t10);
+      t19 = sin(t10);
+      t20 = dGMax*t16*t19;
+      t21 = t20 + t6;
+      t22 = pow(t21,2);
+      t23 = -1 + t22;
+      t24 = sqrt(t23);
+      t28 = pow(L,2);
+      t14 = t13 + t6;
+      t15 = log(t14);
+      t29 = pow(t16,2);
+      t30 = 1/t29;
+      t25 = t20 + t24 + t6;
+      t26 = log(t25);
+      t31 = rfcaSinc1(t9);
+      t34 = cos(t10);
+      t35 = dGMax*t16*t34*t8;
+      t36 = (dGMax*kapD000010*L*t19*t31)/2.;
+      t38 = 1/t24;
+      t41 = 1/t25;
+      t44 = 1/t6;
+      t47 = 1/t14;
+      t45 = t4*t44;
+      t55 = (dGMax*kapD000001*L*t16*t34)/2.;
+      t56 = (dGMax*kapD000001*L*t19*t31)/2.;
+      t37 = t35 + t36;
+      t62 = t23*t24;
+      t63 = 1/t62;
+      t57 = t45 + t55 + t56;
+      t18 = L*P00*t1*t11*t12*t15*t17*t8;
+      t27 = -(L*P00*t1*t11*t12*t17*t26*t8);
+      t32 = (kapD000010*P00*t1*t12*t15*t28*t30*t31)/2.;
+      t33 = -0.5*(kapD000010*P00*t1*t12*t26*t28*t30*t31);
+      t39 = t21*t37*t38;
+      t40 = t35 + t36 + t39;
+      t42 = L*P00*t1*t12*t17*t40*t41;
+      t43 = t18 + t27 + t32 + t33 + t42;
+      t46 = t13 + t45;
+      t48 = -(L*P00*t1*t12*t17*t46*t47);
+      t49 = -(L*P00*t1*t12*t15*t17);
+      t50 = (kapD000001*P00*t1*t11*t12*t15*t17*t28)/2.;
+      t51 = L*P00*t1*t12*t17*t26;
+      t52 = -0.5*(kapD000001*P00*t1*t11*t12*t17*t26*t28);
+      t53 = (kapD000001*P00*t1*t12*t15*t28*t30*t31)/2.;
+      t54 = -0.5*(kapD000001*P00*t1*t12*t26*t28*t30*t31);
+      t58 = t21*t38*t57;
+      t59 = t45 + t55 + t56 + t58;
+      t60 = L*P00*t1*t12*t17*t41*t59;
+      t61 = t48 + t49 + t50 + t51 + t52 + t53 + t54 + t60;
+      t64 = -(P00*t21*t37*t63);
+      t65 = -(P00*t21*t57*t63);
+      t66 = P00*t38;
+      t67 = t65 + t66;
+      t73 = t13 + t24;
+      t74 = 1/t73;
+      t76 = 1/t22;
+      t68 = 2*t6;
+      t69 = t20 + t68;
+      t70 = (dGMax*kapD020000*L*t16*t34)/2.;
+      t71 = (dGMax*kapD020000*L*t19*t31)/2.;
+      t72 = t70 + t71;
+      t78 = 1/t21;
+      t80 = pow(t73,2);
+      t81 = 1/t80;
+      t93 = (dGMax*kapD000200*L*t16*t34)/2.;
+      t94 = (dGMax*kapD000200*L*t19*t31)/2.;
+      t95 = t93 + t94;
+      t82 = -t13;
+      t83 = -2*t4;
+      t108 = pow(t37,2);
+      t113 = pow(t8,2);
+      t116 = pow(kapD000010,2);
+      t121 = t21*t22;
+      t122 = 1/t121;
+      t111 = (dGMax*kapD000020*L*t16*t34)/2.;
+      t112 = dGMax*kapD000010*L*t31*t34*t8;
+      t114 = -(dGMax*t113*t16*t19);
+      t115 = (dGMax*kapD000020*L*t19*t31)/2.;
+      t117 = rfcaSinc2(t9);
+      t118 = (dGMax*t116*t117*t19*t28)/4.;
+      t119 = t111 + t112 + t114 + t115 + t118;
+      t125 = t3*t6;
+      t126 = -(L*t21*t37*t38*t69*t81);
+      t127 = L*t37*t74;
+      t128 = t125 + t126 + t127;
+      t131 = 1/t23;
+      t132 = t73*t80;
+      t133 = 1/t132;
+      t146 = (kapD000011*L)/2.;
+      t147 = k*P00*t44;
+      t148 = -(k*t3*t6);
+      t149 = t146 + t147 + t148;
+      t150 = dGMax*t149*t16*t34;
+      t151 = (dGMax*kapD000001*kapD000010*t28*t31*t34)/4.;
+      t152 = (dGMax*kapD000001*L*t31*t34*t8)/2.;
+      t153 = -0.5*(dGMax*kapD000001*L*t16*t19*t8);
+      t154 = (dGMax*kapD000011*L*t19*t31)/2.;
+      t155 = (dGMax*kapD000001*kapD000010*t117*t19*t28)/4.;
+      t156 = t150 + t151 + t152 + t153 + t154 + t155;
+      t160 = t13 + t58;
+      t161 = -(L*t160*t69*t81);
+      t162 = 2*t4*t44;
+      t163 = t162 + t55 + t56;
+      t164 = L*t163*t74;
+      t165 = t161 + t164;
+      t186 = pow(t57,2);
+      t189 = pow(t4,2);
+      t190 = t5*t6;
+      t191 = 1/t190;
+      t194 = pow(kapD000001,2);
+      t192 = -(t189*t191);
+      t193 = (dGMax*kapD000002*L*t16*t34)/2.;
+      t195 = (dGMax*t194*t28*t31*t34)/2.;
+      t196 = -0.25*(dGMax*t16*t19*t194*t28);
+      t197 = (dGMax*kapD000002*L*t19*t31)/2.;
+      t198 = (dGMax*t117*t19*t194*t28)/4.;
+      t199 = t192 + t193 + t195 + t196 + t197 + t198 + t45;
+      t205 = pow(t160,2);
+      t211 = t13*t4;
+      t212 = 1/t211;
+      t227 = pow(t23,2);
+      t228 = 1/t227;
+      T[0][4][1] = t43;
+      T[0][5][1] = t61;
+      T[1][4][1] = t64;
+      T[1][5][1] = t67;
+      T[2][4][3] = t43;
+      T[2][5][3] = t61;
+      T[3][4][3] = t64;
+      T[3][5][3] = t67;
+      T[4][1][1] = (L*t38*t69*t72*t74 - L*t24*t69*t72*t74*t76 + t24*t78*(L*t72*t74 - L*t69*t81*(t82 + (t38*(2*t21*t72 + t83))/2.)))/2.;
+      T[4][3][3] = (L*t38*t69*t74*t95 - L*t24*t69*t74*t76*t95 + t24*t78*(L*t74*t95 - L*t69*t81*(t82 + (t38*(t83 + 2*t21*t95))/2.)))/2.;
+      T[4][4][4] = (2*t128*t37*t38 + 2*L*t108*t122*t24*t69*t74 + L*t119*t38*t69*t74 - L*t108*t21*t63*t69*t74 - 2*t128*t24*t37*t76 - L*t119*t24*t69*t74*t76 - L*t108*t38*t69*t74*t78 + t24*t78*(2*L*t108*t131*t133*t22*t69 + L*t119*t74 - 2*L*t108*t21*t38*t81 - L*t108*t38*t69*t81 - L*t119*t21*t38*t69*t81 + L*t108*t22*t63*t69*t81))/2.;
+      T[4][5][4] = t165*t37*t38 + t128*t38*t57 + L*t156*t38*t69*t74 + 2*L*t122*t24*t37*t57*t69*t74 - L*t21*t37*t57*t63*t69*t74 - t165*t24*t37*t76 - t128*t24*t57*t76 - L*t156*t24*t69*t74*t76 - L*t37*t38*t57*t69*t74*t78 + t24*t78*(P00*t44 - t3*t6 + 2*L*t133*t160*t21*t37*t38*t69 + L*t156*t74 - L*t160*t37*t81 - L*t163*t21*t37*t38*t81 - L*((t38*(2*t156*t21 + 2*t37*t57))/2. - t22*t37*t57*t63)*t69*t81);
+      T[4][5][5] = (2*t165*t38*t57 + 2*L*t122*t186*t24*t69*t74 + L*t199*t38*t69*t74 - L*t186*t21*t63*t69*t74 - 2*t165*t24*t57*t76 - L*t199*t24*t69*t74*t76 - L*t186*t38*t69*t74*t78 + t24*t78*(2*L*t133*t205*t69 + L*(t162 - 2*t189*t191 + t193 + t195 + t196 + t197 + t198)*t74 - 2*L*t160*t163*t81 - L*(t13 - t189*t212 + ((2*t186 + 2*t199*t21)*t38)/2. - t186*t22*t63)*t69*t81))/2.;
+      T[5][1][1] = (t131*t21*t72)/2.;
+      T[5][3][3] = (t131*t21*t95)/2.;
+      T[5][4][4] = (t108*t131 + t119*t131*t21 - t108*t22*t228)/2.;
+      T[5][5][4] = t131*t156*t21 + t131*t37*t57 - t22*t228*t37*t57;
+      T[5][5][5] = (t131*t186 + t131*t199*t21 - t186*t22*t228)/2.;
+    }
+  }
+}
+
+/* Evaluate rfcaLinearGainMatrix() with the reference phase offset by dPhi and 1/beta_wave by dIBw,
+ * accumulating weight*(matrix) into Msum and weight*(energy gain) into *dgammaSum. */
+static void rfcaLinearGainMatrixAccumulate(double P0, double dGMax, double phi0, double L, double k, double iBw,
+                                           double weight, VMATRIX *Mtmp, VMATRIX *Msum, double *dgammaSum) {
+  double kap0, dgamma = 0;
+  long i, j, l;
+  kap0 = rfcaSolveKappa(P0, dGMax, phi0, L, k, iBw);
+  rfcaLinearGainMatrix(P0, dGMax, phi0, L, k, iBw, kap0, Mtmp->order, &dgamma, Mtmp->C, Mtmp->R, Mtmp->T);
+  *dgammaSum += weight * dgamma;
+  for (i = 0; i < 6; i++) {
+    Msum->C[i] += weight * Mtmp->C[i];
+    for (j = 0; j < 6; j++) {
+      Msum->R[i][j] += weight * Mtmp->R[i][j];
+      if (Msum->order > 1)
+        for (l = 0; l <= j; l++)
+          Msum->T[i][j][l] += weight * Mtmp->T[i][j][l];
+    }
+  }
+}
+
+/* rfcaLinearGainMatrix() for the reference phase phi0, robust near zero reference energy gain.
+ * The generated expressions divide by the gain, dGMax*sinc(u)*sin(phi0+u) with u=kap0*L/2, and difference
+ * quantities of order gamma^2, so near a zero of sin(phi0+u) (zero-crossing phase) or of sinc(u) the result
+ * loses about eps*gamma/gain in relative precision.  There the matrix, which is smooth in phi0 and in the
+ * slip, is instead taken from evaluations at offsets +-h and +-2h, combined to cancel errors through
+ * O(h^4): M = [4(M(h)+M(-h)) - (M(2h)+M(-2h))]/6.  h balances the precision loss at gain ~ dGMax*D*h
+ * (D is the derivative of the gain factor with respect to the offset variable) against the truncation error.
+ */
+static void rfcaLinearGainMatrixRobust(double P0, double dGMax, double phi0, double L, double k, double iBw,
+                                       double u, VMATRIX *M, double *dgammaOut) {
+  double G0, sc, D, h, w[4] = {4. / 6, 4. / 6, -1. / 6, -1. / 6}, f[4] = {1, -1, 2, -2};
+  long i, mode = 0;
+  VMATRIX Mtmp;
+
+  G0 = sqrt(P0 * P0 + 1);
+  sc = rfcaSinc0(u);
+  if (L > 0 && fabs(sc) < 1e-3) {
+    /* near a zero of sinc(u): vary the slip, u -> u + offset, via 1/beta_wave */
+    D = fabs(rfcaSinc1(u) * sin(phi0 + u));
+    mode = 2;
+  } else {
+    D = fabs(sc * cos(phi0 + u));
+    mode = 1;
+  }
+  if (D < 1e-6)
+    D = 1e-6;
+  h = 20 * cbrt(8 * DBL_EPSILON * G0 / (fabs(dGMax) * D));
+  if (h < 2e-6)
+    h = 2e-6;
+  if (h > 0.02)
+    h = 0.02;
+  if ((mode == 1 && fabs(sin(phi0 + u)) >= h / 2) || (mode == 2 && fabs(sc) >= h * fabs(rfcaSinc1(u)) / 2)) {
+    double kap0 = rfcaSolveKappa(P0, dGMax, phi0, L, k, iBw);
+    rfcaLinearGainMatrix(P0, dGMax, phi0, L, k, iBw, kap0, M->order, dgammaOut, M->C, M->R, M->T);
+    return;
+  }
+  initialize_matrices(&Mtmp, Mtmp.order = M->order);
+  /* M is a weighted sum of the evaluations, so start from zero (the caller may have preset C[4]) */
+  null_matrices(M, 0);
+  *dgammaOut = 0;
+  for (i = 0; i < 4; i++) {
+    if (mode == 1)
+      rfcaLinearGainMatrixAccumulate(P0, dGMax, phi0 + f[i] * h, L, k, iBw, w[i], &Mtmp, M, dgammaOut);
+    else
+      /* kappa = k*(cT/L - iBw), so u -> u + f*h needs iBw -> iBw - 2*f*h/(k*L) */
+      rfcaLinearGainMatrixAccumulate(P0, dGMax, phi0, L, k, iBw - 2 * f[i] * h / (k * L), w[i], &Mtmp, M, dgammaOut);
+  }
+  free_matrices(&Mtmp);
+}
+
 VMATRIX *rf_cavity_matrix(double length, double voltage, double frequency, double phase,
                           double *P_central, long order, long end1Focus, long end2Focus,
                           char *bodyFocusModel, long standingWave,
                           long change_p0, double Preference, ELEMENT_LIST *elem, RUN *run)
 {
   VMATRIX *M, *Medge, *Mtot, *tmp;
-  double *C, **R, ***T, dP, gamma, dgamma, dgammaMax;
+  double *C, **R, dP, gamma, dgamma, dgammaMax;
   double cos_phase, sin_phase;
   double inverseF[2] = {0, 0};
   short useSRSModel=0, useTWModel=0, matrixMethod=0;
+  /* Linear-gain model: the end lenses use the local accelerating gradient, dgammaMax*sin(phase)/L,
+     at the reference particle's entrance and exit phases (see rfcaLgTrackParticle) */
+  short localEndFocus = 0;
+  double phiEnd1 = 0, phiEnd2 = 0, kEdge = 0, iBwEdge = 0;
 
   if (voltage == 0)
     return drift_matrix(length, order);
@@ -2468,7 +3035,6 @@ VMATRIX *rf_cavity_matrix(double length, double voltage, double frequency, doubl
   M = tmalloc(sizeof(*M));
   M->order = order > 2 ? 2 : order;
   initialize_matrices(M, M->order);
-  T = M->T;
   R = M->R;
   C = M->C;
 
@@ -2502,85 +3068,44 @@ VMATRIX *rf_cavity_matrix(double length, double voltage, double frequency, doubl
     run->always_change_p0 = cp0Save;
     return M;
   } else if (!useSRSModel) {
-    /* old TRANSPORT matrix */
-    double p00s, sinPhi0, cosPhi0, cotPhi0,
-      cscPhi0, f1, sf1, f2, cos2phi0, f4, f2s, f5, logf4, sf5,
-      dgMaxs, sqrt2, f5_1p5, cosPhi0s, sinPhi0s, lambdas, f6, logf6,
-      sinPhi0c, dgMaxc, f1_1p5, f7, f7s;
-    /* double PIs, f3; */
-    double p00, dgMax, phi0, lambda, L;
-
+    /* Linear-energy-gain matrix with average-speed phase slip (see rfcaLinearGainMatrix) */
+    double phi0, kRf, iBw, u, kap0, P0 = *P_central;
+    short phaseAtCenter = 1;
+    if (elem->type == T_RFCA)
+      phaseAtCenter = ((RFCA *)elem->p_elem)->phaseAtCenter;
+    else if (elem->type == T_RFCW)
+      phaseAtCenter = ((RFCW *)elem->p_elem)->phaseAtCenter;
     phi0 = phase * PI / 180;
-    if (fabs(sin(phi0)) < 1e-6)
-      phi0 += 2e-6;
-
-    p00 = *P_central;
-    dgMax = dgammaMax;
-    lambda = c_mks / frequency;
-    L = length;
-
-    p00s = sqr(p00);
-    sinPhi0 = sin(phi0);
-    cosPhi0 = cos(phi0);
-    cotPhi0 = 1 / tan(phi0);
-    cscPhi0 = 1 / sin(phi0);
-    f1 = 1 + p00s;
-    sf1 = sqrt(f1);
-    f2 = sf1 + dgMax * sinPhi0;
-    /* f3 = p00s+sf1; */
-    cos2phi0 = cos(2 * phi0);
-    f4 = p00 + sf1;
-    f2s = sqr(f2);
-    f5 = -1 + f2s;
-    logf4 = log(f4);
-    sf5 = sqrt(f5);
-    dgMaxs = sqr(dgMax);
-    sqrt2 = sqrt(2);
-    f5_1p5 = pow(f5, 1.5);
-    cosPhi0s = sqr(cosPhi0);
-    sinPhi0s = sqr(sinPhi0);
-    lambdas = sqr(lambda);
-    f6 = f2 + sf5;
-    logf6 = log(f6);
-    sinPhi0c = ipow3(sinPhi0);
-    dgMaxc = ipow3(dgMax);
-    f1_1p5 = pow(f1, 1.5);
-    f7 = p00s + 2 * dgMax * sf1 * sinPhi0 + dgMaxs * sinPhi0s;
-    f7s = sqr(f7);
-    /* PIs = sqr(PI); */
-
-    R[0][0] = R[2][2] = R[4][4] = 1;
-    R[0][1] = R[2][3] = (L * p00 * cscPhi0 * (-logf4 + logf6)) / dgMax;
-    R[1][1] = R[3][3] = p00 / sf5;
-    R[5][4] = (2 * dgMax * PI * cosPhi0 * (f2)) / (lambda * (f5));
-    R[5][5] = (p00s * (f2)) / (sf1 * (f5));
-
-    if (order > 1) {
-      T[0][4][1] = T[2][4][3] = (2 * L * p00 * PI * cotPhi0 *
-                                 (dgMax + (cscPhi0 *
-                                           (logf4 - logf6) *
-                                           sqrt(dgMaxs + 2 * p00s - dgMaxs * cos2phi0 + 4 * dgMax * sf1 * sinPhi0)) /
-                                            sqrt2)) /
-                                (dgMax * lambda * sf5);
-
-      T[0][5][1] = T[2][5][3] =
-        (L * p00 * cscPhi0 * (-((p00 + p00s / sf1) / (f4)) - logf4 + logf6 + p00s / (sf1 * sf5))) / dgMax;
-
-      T[1][4][1] = T[3][4][3] = (-2 * dgMax * p00 * PI * cosPhi0 * (f2)) / (lambda * f5_1p5);
-
-      T[1][5][1] = T[3][5][3] = (dgMax * p00 * sinPhi0 * (2 + p00s + dgMax * sf1 * sinPhi0)) / (sf1 * f5_1p5);
-
-      T[5][1][1] = T[5][3][3] =
-        (-0.25 * L * p00s * cscPhi0 * (log(-1 + sf1) - 1. * log(1 + sf1) - 1. * log(-1 + f2) + log(1 + f2))) / dgMax;
-
-      T[5][4][4] =
-        (-19.739208802178716 * dgMax * (dgMax * cosPhi0s + sinPhi0 * (p00s * sf1 + dgMax * (2 + 3 * p00s) * sinPhi0 + 3 * dgMaxs * sf1 * sinPhi0s + dgMaxc * sinPhi0c))) / (lambdas * f7s);
-
-      T[5][5][4] = (-2 * dgMax * p00s * PI * cosPhi0) / (lambda * sf1 * f7s);
-
-      T[5][5][5] =
-        (0.5 * dgMax * p00s * sinPhi0 * (2 + 3 * p00s + 3 * dgMax * sf1 * sinPhi0 + dgMaxs * sinPhi0s)) / (f1_1p5 * f7s);
+    kRf = PIx2 * frequency / c_mks;
+    iBw = standingWave ? 0 : 1;
+    if (phaseAtCenter && standingWave && (elem->type == T_RFCA || elem->type == T_RFCW))
+      printWarningWithContext(entity_name[elem->type], elem->name,
+                              "RFCA/RFCW with STANDING_WAVE=1 and PHASE_AT_CENTER=1 (the default): PHASE is the phase at the cavity center.",
+                              "This differs greatly from the phase at the entrance (by about 90 degrees for a half-wavelength cell). Set PHASE_AT_CENTER=0 to refer PHASE to the entrance.");
+    if (phaseAtCenter) {
+      /* PHASE is the reference particle's phase at the center; convert to the entrance phase */
+      double phiC = phi0;
+      switch (rfcaLgEntrancePhaseFromCenter(P0, dgammaMax, phiC, length, kRf, iBw, &phi0, &kap0)) {
+      case 1:
+        break;
+      case 0:
+        bombElegant("RFCA matrix: reference particle is stopped by the cavity", NULL);
+        break;
+      default:
+        bombElegant("RFCA matrix: failed to solve for the phase-slip rate", NULL);
+        break;
+      }
     }
+    kap0 = rfcaSolveKappa(P0, dgammaMax, phi0, length, kRf, iBw);
+    u = kap0 * length / 2;
+    rfcaLinearGainMatrixRobust(P0, dgammaMax, phi0, length, kRf, iBw, u, M, &dgamma);
+    localEndFocus = 1;
+    phiEnd1 = phi0;
+    phiEnd2 = phi0 + 2 * u;
+    kEdge = kRf;
+    iBwEdge = iBw;
+    gamma = sqrt(sqr(P0) + 1);
+    dP = sqrt(sqr(gamma + dgamma) - 1) - P0;
   } else {
     /* note that Rosenzweig and Serafini use gamma in places
        * where they should probably use momentum, but I'll keep
@@ -2603,11 +3128,10 @@ VMATRIX *rf_cavity_matrix(double length, double voltage, double frequency, doubl
 
   if (length && (end1Focus || end2Focus)) {
     short end;
-    if (end1Focus) {
-      inverseF[0] = dgamma / (2 * length * gamma);
-    }
+    if (end1Focus)
+      inverseF[0] = (localEndFocus ? dgammaMax * sin(phiEnd1) : dgamma) / (2 * length * gamma);
     if (end2Focus)
-      inverseF[1] = -dgamma / (2 * length * (gamma + dgamma));
+      inverseF[1] = -(localEndFocus ? dgammaMax * sin(phiEnd2) : dgamma) / (2 * length * (gamma + dgamma));
     Medge = tmalloc(sizeof(*Medge));
     initialize_matrices(Medge, Medge->order = M->order);
     Medge->R[0][0] = Medge->R[1][1] = Medge->R[2][2] = Medge->R[3][3] =
@@ -2615,10 +3139,21 @@ VMATRIX *rf_cavity_matrix(double length, double voltage, double frequency, doubl
     Mtot = tmalloc(sizeof(*Mtot));
     initialize_matrices(Mtot, Mtot->order = M->order);
     for (end = 0; end < 2; end++) {
-      if (inverseF[end]) {
-        Medge->R[1][0] = Medge->R[3][2] = -inverseF[end];
-      } else
+      /* Skip only a disabled lens: a lens with zero strength for the reference particle (its phase
+       * at that end at a zero crossing) still focuses early or late particles, which the
+       * second-order terms below describe. */
+      if (!(end == 0 ? end1Focus : end2Focus))
         continue;
+      Medge->R[1][0] = Medge->R[3][2] = -inverseF[end];
+      if (localEndFocus && Medge->order > 1) {
+        /* Second-order terms: in tracking each particle's lens strength depends on its own phase
+         * and energy, so x' -> x' - x*(1/f + a*s + b*delta) gives T[1][4][0] = -a, T[1][5][0] = -b
+         * (and likewise for y), in the coordinates at that end. */
+        double a, b;
+        rfcaEdgeLensDerivatives(end, *P_central, dgammaMax, phiEnd1, length, kEdge, iBwEdge, M->R, &a, &b);
+        Medge->T[1][4][0] = Medge->T[3][4][2] = -a;
+        Medge->T[1][5][0] = Medge->T[3][5][2] = -b;
+      }
       if (end == 0) {
         concat_matrices(Mtot, M, Medge, CONCAT_EXCLUDE_S0);
       } else {
