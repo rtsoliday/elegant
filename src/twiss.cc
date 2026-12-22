@@ -79,6 +79,8 @@ void processTwissAnalysisRequests(ELEMENT_LIST *elem);
 static long twissConcatOrder = 3;
 static long doTuneShiftWithAmplitude = 0;
 static SDDS_DATASET SDDSTswaTunes;
+/* whether this process writes the tune_shift_with_amplitude tune_output file (only one does under Pelegant) */
+static long tswaTuneOutput = 0;
 static long linearChromaticTrackingInitialized = 0;
 void setLinearChromaticTrackingValues(LINE_LIST *beamline);
 
@@ -393,7 +395,6 @@ void propagate_twiss_parameters(TWISS *twiss0, double *tune, long *waists,
   VMATRIX *dispM1, *dispM2;
   ELEMENT_LIST *elemOrig;
   MULT *mult;
-  double KnL;
   static long asinWarning = warningCountLimit;
   std::complex<double> kappa;
   log_entry("propagate_twiss_parameters");
@@ -810,7 +811,7 @@ void propagate_twiss_parameters(TWISS *twiss0, double *tune, long *waists,
      * and P.J. Bryant, "A Simple Theory for Weak Betatron Coupling", CERN 94-01, Vol 1., 207-217.
      */
     std::complex<double> integrand, phaseFactor;
-    double ks, phase, y, K1, K1r, tilt;
+    double ksL, phase, y, K1rL, tilt;
     long q;
 #ifdef DEBUG_COUPLING
     FILE *fp;
@@ -839,9 +840,11 @@ void propagate_twiss_parameters(TWISS *twiss0, double *tune, long *waists,
     couplingFactor[1] = (tune[0] - tune[1]) - q;
     if (n_periods == 1) {
       while (elem) {
-        if ((elem->type == T_QUAD || elem->type == T_KQUAD || elem->type == T_SEXT ||
-             elem->type == T_KSEXT || elem->type == T_SOLE || elem->type == T_MULT) &&
-            (length = *((double *)elem->p_elem))) {
+        /* Zero-length (thin) elements are included: the strengths below are integrated, so a thin MULT
+         * or a QUAD/KQUAD with L=0 and LEFFECTIVE>0 contributes just as tracking applies it */
+        if (elem->type == T_QUAD || elem->type == T_KQUAD || elem->type == T_SEXT ||
+            elem->type == T_KSEXT || elem->type == T_SOLE || elem->type == T_MULT) {
+          length = *((double *)elem->p_elem);
           if (elem->pred) {
             beta[0] = (elem->twiss->betax + elem->pred->twiss->betax) / 2;
             beta[1] = (elem->twiss->betay + elem->pred->twiss->betay) / 2;
@@ -859,55 +862,47 @@ void propagate_twiss_parameters(TWISS *twiss0, double *tune, long *waists,
             phi[1] = (elem->twiss->phiy + twiss0->phiy) / 2;
             y = (elem->twiss->Cy + twiss0->Cy) / 2;
           }
-          ks = K1r = K1 = 0;
-          switch (elem->type) {
-          case T_QUAD:
-            K1r = (K1 = ((QUAD *)(elem->p_elem))->k1) * sin(2 * (tilt = ((QUAD *)(elem->p_elem))->tilt));
-            break;
-          case T_KQUAD:
-            K1r = (K1 = ((KQUAD *)(elem->p_elem))->k1) * sin(2 * (tilt = ((KQUAD *)(elem->p_elem))->tilt));
-            break;
-          case T_SEXT:
-            K1r = ((SEXT *)(elem->p_elem))->k2 * (y - ((SEXT *)(elem->p_elem))->dy) +
-              ((SEXT *)(elem->p_elem))->j1;
-            break;
-          case T_KSEXT:
-            K1r = ((KSEXT *)(elem->p_elem))->k2 * (y - ((SEXT *)(elem->p_elem))->dy) +
-              ((KSEXT *)(elem->p_elem))->j1;
-            break;
-          case T_SOLE:
-            ks = -((SOLE *)(elem->p_elem))->ks;
-            break;
-          case T_MULT:
-            mult = (MULT *)elem->p_elem;
-            if (mult->bore != 0) {
-              double H;
-              H = run->p_central * me_mks * c_mks / e_mks;
-              KnL = dfactorial(mult->order) * mult->BTipL / (H * ipow(mult->bore, mult->order));
-            } else {
-              KnL = mult->KnL;
-            }
-            switch (mult->order) {
-            case 1:
-              K1r = (K1 = KnL / length) * sin(2 * (tilt = mult->tilt));
+          ksL = K1rL = tilt = 0;
+          if (elem->type == T_SOLE)
+            ksL = -((SOLE *)(elem->p_elem))->ks * length;
+          else {
+            /* Integrated skew-quadrupole strength, with FSE, BORE, MULT FACTOR, and LEFFECTIVE as
+             * tracking applies them */
+            MULTIPOLE_STRENGTHS ms;
+            double dyElem = 0;
+            multipoleStrengths(elem, elem->Pref_input, &ms);
+            tilt = ms.tilt;
+            switch (elem->type) {
+            case T_SEXT:
+              dyElem = ((SEXT *)(elem->p_elem))->dy;
               break;
-            case 2:
-              K1r = KnL / length * (y - mult->dy);
+            case T_KSEXT:
+              dyElem = ((KSEXT *)(elem->p_elem))->dy;
+              break;
+            case T_MULT:
+              mult = (MULT *)elem->p_elem;
+              dyElem = mult->dy;
               break;
             default:
               break;
             }
-            break;
+            if (elem->type == T_SEXT || elem->type == T_KSEXT)
+              /* feed-down from the vertical orbit, plus the explicit skew gradient */
+              K1rL = ms.K2L * (y - dyElem) + ms.J1L;
+            else if (elem->type == T_MULT && ((MULT *)elem->p_elem)->order == 2)
+              K1rL = ms.K2L * (y - dyElem);
+            else
+              K1rL = ms.K1L * sin(2 * tilt);
           }
-          if (K1r != 0 || ks != 0) {
-            integrand = (K1r + (alpha[0] / beta[0] - alpha[1] / beta[1]) * ks / 2 - std::complex<double>(0, 1) * (1 / beta[0] + 1 / beta[1]) * ks / 2.0) * sqrt(beta[0] * beta[1]) / PIx2 * length;
+          if (K1rL != 0 || ksL != 0) {
+            integrand = (K1rL + (alpha[0] / beta[0] - alpha[1] / beta[1]) * ksL / 2 - std::complex<double>(0, 1) * (1 / beta[0] + 1 / beta[1]) * ksL / 2.0) * sqrt(beta[0] * beta[1]) / PIx2;
             phase = phi[0] - phi[1] - (tune[0] - tune[1] - q) * PIx2 * (elem->end_pos - length / 2) / sTotal;
             phaseFactor = cexpi(phase);
             kappa = kappa + integrand * phaseFactor;
           }
 #ifdef DEBUG_COUPLING
           fprintf(fp, (char *)"%s %e %e %e %e %e %e %e %e %e %e %e %e %e %e\n",
-                  elem->name, elem->end_pos - length / 2 + i * sTotal, length, K1r, tilt, ks,
+                  elem->name, elem->end_pos - length / 2 + i * sTotal, length, K1rL, tilt, ksL,
                   (phi[0] + i * (tune[0] / n_periods)) - (phi[1] + i * (tune[1] / n_periods)),
                   (tune[0] - tune[1] - q) * PIx2 * (elem->end_pos - length / 2 + i * sTotal) / (n_periods * sTotal),
                   phase, phaseFactor.real(), phaseFactor.imag(),
@@ -1909,8 +1904,9 @@ void finish_twiss_output(LINE_LIST *beamline) {
     SDDS_PrintErrors(stderr, SDDS_VERBOSE_PrintErrors | SDDS_EXIT_PrintErrors);
   }
   SDDS_twiss_initialized = twiss_count = 0;
-  if (doTuneShiftWithAmplitude && tune_shift_with_amplitude_struct.tune_output)
+  if (doTuneShiftWithAmplitude && tswaTuneOutput)
     SDDS_Terminate(&SDDSTswaTunes);
+  tswaTuneOutput = 0;
   doTuneShiftWithAmplitude = 0;
 
   if (s_dependent_driving_terms_file) {
@@ -2259,9 +2255,23 @@ void compute_twiss_parameters(RUN *run, LINE_LIST *beamline, double *starting_co
   dbetax = dbetay = 0;
   dalphax = dalphay = 0;
 
-  for (i = 0; i < N_TSWA; i++)
-    for (j = 0; j < N_TSWA; j++)
-      beamline->dnux_dA[i][j] = beamline->dnuy_dA[i][j] = 0;
+  /* Tune shift with amplitude from tracking isn't recomputed when the twiss parameters are updated during
+   * tracking (e.g., because a magnet is modulated).  Nothing in tracking uses it, it would cost many turns of
+   * test-particle tracking per update, and that tracking would be nested inside the tracking run.  The values
+   * from before tracking are kept.  The matrix method (turns=0) is cheap and is still done. */
+  long tswaNow = doTuneShiftWithAmplitude &&
+    !(tune_shift_with_amplitude_struct.turns > 0 && trackingIsActive());
+  if (doTuneShiftWithAmplitude && !tswaNow) {
+    static short tswaSkipNoted = 0;
+    if (!tswaSkipNoted) {
+      printf((char *)"Note: tune shift with amplitude from tracking is not recomputed in twiss updates during tracking.\n");
+      tswaSkipNoted = 1;
+    }
+  }
+  if (tswaNow)
+    for (i = 0; i < N_TSWA; i++)
+      for (j = 0; j < N_TSWA; j++)
+        beamline->dnux_dA[i][j] = beamline->dnuy_dA[i][j] = 0;
 
   for (i = 0; i < 3; i++)
     beamline->drivingTerms.h21000[i] = beamline->drivingTerms.h30000[i] = beamline->drivingTerms.h10110[i] =
@@ -2295,7 +2305,7 @@ void compute_twiss_parameters(RUN *run, LINE_LIST *beamline, double *starting_co
       beamline->chromaticity[0] *= n_periods;
       beamline->chromaticity[1] *= n_periods;
       computeChromaticTuneLimits(beamline);
-      if (doTuneShiftWithAmplitude)
+      if (tswaNow)
         computeTuneShiftWithAmplitude(beamline->dnux_dA, beamline->dnuy_dA,
                                       beamline->nuxTswaExtrema, beamline->nuyTswaExtrema,
                                       beamline->twiss0, beamline->tune, M, beamline, run,
@@ -2340,7 +2350,7 @@ void compute_twiss_parameters(RUN *run, LINE_LIST *beamline, double *starting_co
       beamline->chromaticity[0] *= n_periods;
       beamline->chromaticity[1] *= n_periods;
       computeChromaticTuneLimits(beamline);
-      if (doTuneShiftWithAmplitude)
+      if (tswaNow)
         computeTuneShiftWithAmplitude(beamline->dnux_dA, beamline->dnuy_dA,
                                       beamline->nuxTswaExtrema, beamline->nuyTswaExtrema,
                                       beamline->twiss0, beamline->tune, M, beamline, run,
@@ -3117,44 +3127,50 @@ void incrementRadIntegrals(RADIATION_INTEGRALS *radIntegrals, double *dI, ELEMEN
     }
   } else {
     MULT *mult = NULL;
-    double KnMult = 0;
+    MULTIPOLE_STRENGTHS ms;
+    /* Strengths with FSE, BORE, MULT FACTOR, and LEFFECTIVE as tracking applies them.  An off-axis
+     * quadrupole or sextupole is treated as a bend over its field region. */
+    multipoleStrengths(elem, pCentral, &ms);
     isBend = 1;
-    if (elem->type == T_MULT) {
-      double H = 0;
-      H = pCentral * me_mks * c_mks / e_mks;
+    if (elem->type == T_MULT)
       mult = (MULT *)elem->p_elem; /* only used if type==T_MULT */
-      if ((length = mult->length) < 1e-6)
-        length = 1e-6;
-      if (mult->bore)
-        KnMult = dfactorial(mult->order) * mult->BTipL / (H * ipow(mult->bore, mult->order) * length);
-      else
-        KnMult = mult->KnL / length;
-    }
     if (elem->type == T_QUAD || elem->type == T_KQUAD || (elem->type == T_MULT && mult->order == 1)) {
-      if (!coord && !coord[0]) {
+      if ((length = ms.fieldLength) < 1e-6 && elem->type == T_MULT)
+        length = 1e-6; /* as before for a thin MULT */
+      if (!coord || !coord[0] || length <= 0) {
         isBend = 0;
       } else {
+        double lEnd = 0, x0 = coord[0];
+        K1 = ms.K1L / length;
         switch (elem->type) {
         case T_QUAD:
           qptr = (QUAD *)(elem->p_elem);
-          length = qptr->length;
           kick = qptr->xkick * qptr->xKickCalibration;
-          K1 = qptr->k1;
           dx = qptr->dx;
+          lEnd = (qptr->length - length) / 2;
           break;
         case T_KQUAD:
           qptrk = (KQUAD *)(elem->p_elem);
-          length = qptrk->length;
           kick = qptrk->xkick * qptrk->xKickCalibration;
-          K1 = qptrk->k1;
           dx = qptrk->dx;
+          lEnd = (qptrk->length - length) / 2;
           break;
         case T_MULT:
-          K1 = KnMult;
           dx = mult->dx;
           break;
         }
-        if (!(h = K1 * (coord[0] - dx))) {
+        if (lEnd != 0) {
+          /* LEFFECTIVE: the field region starts after a field-free drift, so carry the optics and the
+           * orbit to its entrance */
+          beta0 += (-2 * alpha0 + gamma0 * lEnd) * lEnd;
+          alpha0 -= gamma0 * lEnd;
+          eta0 += etap0 * lEnd;
+          betay0 += (-2 * alphay0 + gammay0 * lEnd) * lEnd;
+          alphay0 -= gammay0 * lEnd;
+          etay0 += etapy0 * lEnd;
+          x0 += coord[1] * lEnd;
+        }
+        if (!(h = K1 * (x0 - dx))) {
           isBend = 0;
         } else {
           /* The kick is subtracted because a positive angle bends toward the
@@ -3166,24 +3182,22 @@ void incrementRadIntegrals(RADIATION_INTEGRALS *radIntegrals, double *dI, ELEMEN
         }
       }
     } else if (elem->type == T_SEXT || elem->type == T_KSEXT || (elem->type == T_MULT && mult->order == 2)) {
-      if (!coord && !coord[0]) {
+      if ((length = ms.fieldLength) < 1e-6 && elem->type == T_MULT)
+        length = 1e-6; /* as before for a thin MULT */
+      if (!coord || !coord[0] || length <= 0) {
         isBend = 0;
       } else {
+        K2 = ms.K2L / length;
         switch (elem->type) {
         case T_SEXT:
           sptr = (SEXT *)(elem->p_elem);
-          length = sptr->length;
-          K2 = sptr->k2;
           dx = sptr->dx;
           break;
         case T_KSEXT:
           sptrk = (KSEXT *)(elem->p_elem);
-          length = sptrk->length;
-          K2 = sptrk->k2;
           dx = sptrk->dx;
           break;
         case T_MULT:
-          K2 = KnMult;
           dx = mult->dx;
           break;
         }
@@ -3486,9 +3500,20 @@ void setupTuneShiftWithAmplitude(NAMELIST_TEXT *nltext, RUN *run) {
         (tune_shift_with_amplitude_struct.x1 < tune_shift_with_amplitude_struct.x0 * 10 ||
          tune_shift_with_amplitude_struct.y1 < tune_shift_with_amplitude_struct.y0 * 10))
       bombElegant((char *)"x1 or y1 is too small (tune_shift_with_amplitude)", NULL);
+    if (!tune_shift_with_amplitude_struct.spread_only) {
+      if (tune_shift_with_amplitude_struct.scale_down_factor <= 1)
+        bombElegant((char *)"scale_down_factor must be greater than 1 (tune_shift_with_amplitude)", NULL);
+      if (tune_shift_with_amplitude_struct.scale_up_factor < 1)
+        bombElegant((char *)"scale_up_factor must be at least 1; 1 turns off scaling up (tune_shift_with_amplitude)",
+                    NULL);
+      if (tune_shift_with_amplitude_struct.scale_up_factor > 1 &&
+          tune_shift_with_amplitude_struct.scale_up_limit >= tune_shift_with_amplitude_struct.scale_down_limit)
+        bombElegant((char *)"scale_up_limit must be less than scale_down_limit (tune_shift_with_amplitude)", NULL);
+    }
   }
   doTuneShiftWithAmplitude = 1;
-  if (tune_shift_with_amplitude_struct.tune_output) {
+  tswaTuneOutput = tune_shift_with_amplitude_struct.tune_output && writePermitted;
+  if (tswaTuneOutput) {
     char *filename_inner_scope;
     filename_inner_scope = compose_filename(tune_shift_with_amplitude_struct.tune_output, run->rootname);
     if (!SDDS_InitializeOutputElegant(&SDDSTswaTunes, SDDS_BINARY, 0, NULL, NULL,
@@ -3527,6 +3552,8 @@ double QElement(double ****Q, long i1, long i2, long i3, long i4) {
   return Q[i1][i2][i3][i4];
 }
 
+/* The most reductions of x1 and y1 by scale_down_factor in one computation */
+#define TSWA_MAX_REDUCTIONS 30
 void computeTuneShiftWithAmplitude(double dnux_dA[N_TSWA][N_TSWA], double dnuy_dA[N_TSWA][N_TSWA],
                                    double *xTuneExtrema, double *yTuneExtrema,
                                    TWISS *twiss, double *tune, VMATRIX *M, LINE_LIST *beamline,
@@ -3537,10 +3564,13 @@ void computeTuneShiftWithAmplitude(double dnux_dA[N_TSWA][N_TSWA], double dnuy_d
   double **xTune, **yTune;
   short **lost;
   double tuneLowerLimit[2], tuneUpperLimit[2];
-  double result, maxResult;
+  double result;
   double x, y;
-  long ix, iy, tries, gridSize, nLost = 0;
-  double upperLimit[2], lowerLimit[2];
+  long ix, iy, tries, gridSize, nLost = 0, reductions = 0;
+  double tuneChange[2];
+  short planeLost[2], scaleDown[2], scaleUp[2], scaledDown[2];
+  /* local copies: scaling the amplitudes down must not change the user's values for later calls */
+  double tswaX1 = tune_shift_with_amplitude_struct.x1, tswaY1 = tune_shift_with_amplitude_struct.y1;
   /*  MATRIX *AxAy, *Coef, *Nu, *AxAyTr, *Mf, *MfInv, *AxAyTrNu; */
   long j, ix1, iy1;
   // long m;
@@ -3565,7 +3595,7 @@ void computeTuneShiftWithAmplitude(double dnux_dA[N_TSWA][N_TSWA], double dnuy_d
   yTune = (double **)czarray_2d(sizeof(**yTune), gridSize, gridSize);
   lost = (short **)czarray_2d(sizeof(**lost), gridSize, gridSize);
 
-  if (tune_shift_with_amplitude_struct.tune_output &&
+  if (tswaTuneOutput &&
       !SDDS_StartPage(&SDDSTswaTunes, gridSize * gridSize)) {
     printf((char *)"Problem starting SDDS page for TSWA tune output\n");
     SDDS_PrintErrors(stdout, SDDS_VERBOSE_PrintErrors);
@@ -3573,9 +3603,13 @@ void computeTuneShiftWithAmplitude(double dnux_dA[N_TSWA][N_TSWA], double dnuy_d
   }
 
   /* use tracking and NAFF */
+  /* Scaling of the amplitudes, plane by plane: x1 (y1) is divided by scale_down_factor if a particle is lost or
+   * the tunes change by more than scale_down_limit at the grid points with x (y) amplitude, and multiplied by
+   * scale_up_factor if they change by less than scale_up_limit, for up to scaling_iterations computations of
+   * the grid.  Scaling down continues past scaling_iterations if needed.  A plane scaled down isn't scaled up
+   * again in the same computation, so the two can't alternate. */
   tries = tune_shift_with_amplitude_struct.scaling_iterations;
-  upperLimit[0] = upperLimit[1] = 1;
-  lowerLimit[0] = lowerLimit[1] = 0;
+  scaledDown[0] = scaledDown[1] = 0;
   while (tries--) {
     // m = 0; /* number of tune points */
     tuneLowerLimit[0] = tuneLowerLimit[1] = 0;
@@ -3584,7 +3618,7 @@ void computeTuneShiftWithAmplitude(double dnux_dA[N_TSWA][N_TSWA], double dnuy_d
     for (ix = 0; ix < gridSize; ix++) {
       x0[ix] =
         x = sqrt(ix *
-                 sqr((tune_shift_with_amplitude_struct.x1 - tune_shift_with_amplitude_struct.x0)) / (gridSize - 1) +
+                 sqr((tswaX1 - tune_shift_with_amplitude_struct.x0)) / (gridSize - 1) +
                  sqr(tune_shift_with_amplitude_struct.x0));
       Ax[ix] = sqr(x) * (1 + sqr(twiss->alphax)) / twiss->betax;
       for (iy = 0; iy < gridSize; iy++) {
@@ -3599,7 +3633,7 @@ void computeTuneShiftWithAmplitude(double dnux_dA[N_TSWA][N_TSWA], double dnuy_d
         // m++;
         y0[iy] =
           y = sqrt(iy *
-                   sqr((tune_shift_with_amplitude_struct.y1 - tune_shift_with_amplitude_struct.y0)) / (gridSize - 1) +
+                   sqr((tswaY1 - tune_shift_with_amplitude_struct.y0)) / (gridSize - 1) +
                    sqr(tune_shift_with_amplitude_struct.y0));
         Ay[iy] = sqr(y) * (1 + sqr(twiss->alphay)) / twiss->betay;
         if (ix == 0 && iy == 0) {
@@ -3632,53 +3666,102 @@ void computeTuneShiftWithAmplitude(double dnux_dA[N_TSWA][N_TSWA], double dnuy_d
     if (tune_shift_with_amplitude_struct.verbose)
       printf((char *)"All tunes computed for TSWA (%ld particles lost)\n", nLost);
 
-    maxResult = -DBL_MAX;
-    if (!tune_shift_with_amplitude_struct.spread_only) {
-      if (nLost) {
-        printf((char *)"Amplitude too large for TSWA computation---particles lost\n");
-      } else {
-        for (ix = 0; ix < gridSize; ix++) {
-          for (iy = 0; iy < gridSize; iy++) {
-            if (ix == 0 && iy == 0)
-              continue;
-            if ((tune_shift_with_amplitude_struct.sparse_grid &&
-                 !(ix == 0 || iy == 0 || ix == iy)) ||
-                (tune_shift_with_amplitude_struct.lines_only &&
-                 !(ix == 0 || iy == 0)))
-              continue;
-            result = fabs(xTune[ix][iy] - xTune[0][0]);
-            if (result > maxResult)
-              maxResult = result;
-            result = fabs(yTune[ix][iy] - yTune[0][0]);
-            if (result > maxResult)
-              maxResult = result;
-          }
+    if (tune_shift_with_amplitude_struct.spread_only)
+      break;
+    if (nLost && lost[0][0]) {
+      /* smaller x1 and y1 can't help: the grid always includes (x0, y0) */
+      printWarning((char *)"tune_shift_with_amplitude: particle lost at the smallest amplitudes (x0, y0).",
+                   (char *)"Giving up; tune shifts and spreads are set to values that indicate losses.");
+      break;
+    }
+
+    /* the largest tune change, and any loss, at the grid points with each plane's amplitude */
+    tuneChange[0] = tuneChange[1] = 0;
+    planeLost[0] = planeLost[1] = 0;
+    for (ix = 0; ix < gridSize; ix++) {
+      for (iy = 0; iy < gridSize; iy++) {
+        if (ix == 0 && iy == 0)
+          continue;
+        if ((tune_shift_with_amplitude_struct.sparse_grid &&
+             !(ix == 0 || iy == 0 || ix == iy)) ||
+            (tune_shift_with_amplitude_struct.lines_only &&
+             !(ix == 0 || iy == 0)))
+          continue;
+        if (lost[ix][iy]) {
+          if (ix)
+            planeLost[0] = 1;
+          if (iy)
+            planeLost[1] = 1;
+          continue;
         }
-        if (tune_shift_with_amplitude_struct.verbose)
-          printf((char *)"maximum tune change: %e\n", maxResult);
+        result = fabs(xTune[ix][iy] - xTune[0][0]);
+        if (fabs(yTune[ix][iy] - yTune[0][0]) > result)
+          result = fabs(yTune[ix][iy] - yTune[0][0]);
+        if (ix && result > tuneChange[0])
+          tuneChange[0] = result;
+        if (iy && result > tuneChange[1])
+          tuneChange[1] = result;
       }
-      if (nLost || maxResult > tune_shift_with_amplitude_struct.scale_down_limit) {
-        char warningBuffer[1024];
-        if (upperLimit[0] > tune_shift_with_amplitude_struct.x1)
-          upperLimit[0] = tune_shift_with_amplitude_struct.x1;
-        if (upperLimit[1] > tune_shift_with_amplitude_struct.y1)
-          upperLimit[1] = tune_shift_with_amplitude_struct.y1;
-        tune_shift_with_amplitude_struct.x1 = (upperLimit[0] + 2 * lowerLimit[0]) / 3;
-        tune_shift_with_amplitude_struct.y1 = (upperLimit[1] + 2 * lowerLimit[1]) / 3;
-        snprintf(warningBuffer, 1024,
-                 "Setting tune_shift_with_amplitude_struct.x1=%le and tune_shift_with_amplitude_struct.y1=%le.",
-                 tune_shift_with_amplitude_struct.x1, tune_shift_with_amplitude_struct.y1);
-        printWarning((char *)"tune_shift_with_amplitude: the amplitude specified for calculations too large.",
+    }
+    if (nLost)
+      printf((char *)"Amplitude too large for TSWA computation---particles lost\n");
+    else if (tune_shift_with_amplitude_struct.verbose)
+      printf((char *)"maximum tune change: %e with x amplitude, %e with y amplitude\n", tuneChange[0], tuneChange[1]);
+
+    scaleDown[0] = planeLost[0] || tuneChange[0] > tune_shift_with_amplitude_struct.scale_down_limit;
+    scaleDown[1] = planeLost[1] || tuneChange[1] > tune_shift_with_amplitude_struct.scale_down_limit;
+    if (scaleDown[0] || scaleDown[1]) {
+      char warningBuffer[1024];
+      double newX1, newY1;
+      if (++reductions > TSWA_MAX_REDUCTIONS) {
+        snprintf(warningBuffer, 1024, "Giving up after %d reductions of x1 and y1 (x1=%le, y1=%le).%s",
+                 TSWA_MAX_REDUCTIONS, tswaX1, tswaY1,
+                 nLost ? " Tune shifts and spreads are set to values that indicate losses." :
+                 " The results are for the last amplitudes tried.");
+        printWarning((char *)"tune_shift_with_amplitude: amplitudes could not be reduced enough.", warningBuffer);
+        break;
+      }
+      newX1 = scaleDown[0] ? tswaX1 / tune_shift_with_amplitude_struct.scale_down_factor : tswaX1;
+      newY1 = scaleDown[1] ? tswaY1 / tune_shift_with_amplitude_struct.scale_down_factor : tswaY1;
+      if ((scaleDown[0] && newX1 <= tune_shift_with_amplitude_struct.x0) ||
+          (scaleDown[1] && newY1 <= tune_shift_with_amplitude_struct.y0)) {
+        snprintf(warningBuffer, 1024, "Giving up with x1=%le and y1=%le.%s", tswaX1, tswaY1,
+                 nLost ? " Tune shifts and spreads are set to values that indicate losses." :
+                 " The results are for the last amplitudes tried.");
+        printWarning((char *)"tune_shift_with_amplitude: x1 (y1) can't be reduced to x0 (y0) or below.",
                      warningBuffer);
-        if (tries == 0)
-          tries = 1; /* ensures we don't exit on amplitude too large */
-        continue;
+        break;
       }
+      tswaX1 = newX1;
+      tswaY1 = newY1;
+      scaledDown[0] = scaledDown[0] || scaleDown[0];
+      scaledDown[1] = scaledDown[1] || scaleDown[1];
+      snprintf(warningBuffer, 1024, "Using x1=%le and y1=%le for this computation.", tswaX1, tswaY1);
+      printWarning((char *)"tune_shift_with_amplitude: the amplitude specified for calculations too large.",
+                   warningBuffer);
+      if (tries == 0)
+        tries = 1; /* ensures we don't exit on amplitude too large */
+      continue;
+    }
+
+    scaleUp[0] = scaleUp[1] = 0;
+    if (tune_shift_with_amplitude_struct.scale_up_factor > 1) {
+      scaleUp[0] = !scaledDown[0] && tuneChange[0] < tune_shift_with_amplitude_struct.scale_up_limit;
+      scaleUp[1] = !scaledDown[1] && tuneChange[1] < tune_shift_with_amplitude_struct.scale_up_limit;
+    }
+    if ((scaleUp[0] || scaleUp[1]) && tries > 0) {
+      if (scaleUp[0])
+        tswaX1 *= tune_shift_with_amplitude_struct.scale_up_factor;
+      if (scaleUp[1])
+        tswaY1 *= tune_shift_with_amplitude_struct.scale_up_factor;
+      if (tune_shift_with_amplitude_struct.verbose)
+        printf((char *)"Tune changes too small for TSWA: using x1=%le and y1=%le\n", tswaX1, tswaY1);
+      continue;
     }
     break;
   }
 
-  if (tune_shift_with_amplitude_struct.tune_output) {
+  if (tswaTuneOutput) {
     if (!SDDS_SetParameters(&SDDSTswaTunes, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE,
                             "nuxRmsResidual", -1.0,
                             "nuyRmsResidual", -1.0,
@@ -3891,7 +3974,7 @@ void computeTuneShiftWithAmplitude(double dnux_dA[N_TSWA][N_TSWA], double dnuy_d
       }
     }
 
-    if (tune_shift_with_amplitude_struct.tune_output) {
+    if (tswaTuneOutput) {
       if (!SDDS_SetParameters(&SDDSTswaTunes, SDDS_SET_BY_NAME | SDDS_PASS_BY_VALUE,
                               "nuxRmsResidual", sqrt(nuxChiSqr * (points - terms) / (1.0 * points)),
                               "nuyRmsResidual", sqrt(nuyChiSqr * (points - terms) / (1.0 * points)),
@@ -3933,7 +4016,7 @@ void computeTuneShiftWithAmplitude(double dnux_dA[N_TSWA][N_TSWA], double dnuy_d
     free(nuxCoef);
     free(nuyCoef);
   } else {
-    if (tune_shift_with_amplitude_struct.tune_output) {
+    if (tswaTuneOutput) {
       if (!SDDS_WritePage(&SDDSTswaTunes)) {
         printf((char *)"Problem writing SDDS page for TSWA tune output\n");
         SDDS_PrintErrors(stdout, SDDS_VERBOSE_PrintErrors);
@@ -4053,10 +4136,17 @@ long computeTunesFromTracking(double *tune, double *amp, VMATRIX *M, LINE_LIST *
       for (j = 0; j < nPeriods; j++)
         track_particles(oneParticle, M, oneParticle, one);
     } else {
+      /* The turns are one tracking run of the probe, made one do_tracking() call per turn: each call after the
+       * first continues that run (CONTINUE_TRACKING_RUN), as a single call would, keeping the tracking clock,
+       * the CHANGE_T cavity, and the rf references.  Otherwise a cavity that isn't harmonic to the CHANGE_T cavity
+       * loses the phase of the time removed on earlier turns, and the rf takes its reference from the probe again
+       * on every turn.  With CTFT_CONTINUE (e.g., the second interval of a frequency map or tune footprint) the
+       * call continues the probe's run from an earlier call, so even its first turn continues. */
       if (!do_tracking(NULL, oneParticle, 1, NULL, beamline, &p, (double **)NULL,
                        (BEAM_SUMS **)NULL, (long *)NULL,
                        (TRAJECTORY *)NULL, run, 0,
-                       TEST_PARTICLES + (allowLosses ? TEST_PARTICLE_LOSSES : 0) + TIME_DEPENDENCE_OFF,
+                       TEST_PARTICLES + (allowLosses ? TEST_PARTICLE_LOSSES : 0) + TIME_DEPENDENCE_OFF +
+                         (i > 1 || (flags & CTFT_CONTINUE) ? CONTINUE_TRACKING_RUN : 0),
                        nPeriods, i - 1 + turnOffset, NULL, NULL, NULL, NULL, NULL)) {
         if (!allowLosses)
           printWarning((char *)"Test particle lost when computing tunes from tracking", NULL);
@@ -4382,6 +4472,12 @@ long computeTunesFromTrackingBatch(double *tune, double *amp, VMATRIX *M,
     for (row = 0; row < nRows; row++)
       inCall[(long)rows[row][particleIDIndex] - 1] = 1;
 #if defined(HAVE_GPU)
+    /* a first interval starts these particles' tracking runs: forget rf references they set before (a second
+     * interval keeps those of the first; see rfcaRemapTuneReferences()) */
+    if (!(flags & CTFT_CONTINUE))
+      rfcaForgetTuneReferences(rows, nRows);
+#endif
+#if defined(HAVE_GPU)
     if (!(flags & CTFT_USE_MATRIX) && nPeriods == 1 && !trackingWedgeFunctionsActive()) {
       tuneHistory = history;
       tuneHistorySeen = seen;
@@ -4397,7 +4493,7 @@ long computeTunesFromTrackingBatch(double *tune, double *amp, VMATRIX *M,
           (double **)NULL,
           (BEAM_SUMS **)NULL, (long *)NULL, (TRAJECTORY *)NULL, run, 0,
           TEST_PARTICLES + (allowLosses ? TEST_PARTICLE_LOSSES : 0) +
-            TIME_DEPENDENCE_OFF,
+            TIME_DEPENDENCE_OFF + ((flags & CTFT_CONTINUE) ? CONTINUE_TRACKING_RUN : 0),
           turns - 1, turnOffset, NULL, NULL, NULL, NULL, NULL);
       setTrackingOmniWedgeGpuFunction(NULL);
       setTrackingOmniWedgeFunction(NULL);
@@ -4423,12 +4519,14 @@ long computeTunesFromTrackingBatch(double *tune, double *amp, VMATRIX *M,
         for (period = 0; period < nPeriods; period++)
           track_particles(rows, M, rows, active);
       } else {
+        /* one tracking run made one call per turn: continue the clock and rf references after the first, and
+         * throughout a call that continues the run (CTFT_CONTINUE), as computeTunesFromTracking() does */
         active = do_tracking(
           NULL, rows, active, NULL, beamline, &pCall,
           (double **)NULL,
           (BEAM_SUMS **)NULL, (long *)NULL, (TRAJECTORY *)NULL, run, 0,
           TEST_PARTICLES + (allowLosses ? TEST_PARTICLE_LOSSES : 0) +
-            TIME_DEPENDENCE_OFF,
+            TIME_DEPENDENCE_OFF + (turn > 1 || (flags & CTFT_CONTINUE) ? CONTINUE_TRACKING_RUN : 0),
           nPeriods, turn - 1 + turnOffset, NULL, NULL, NULL, NULL, NULL);
       }
       memset(seen, 0, particles * sizeof(*seen));
@@ -5192,20 +5290,19 @@ void computeSDrivingTerms(LINE_LIST *beamline) {
       k2 = j1 = j2 = tilt = 0.; /* get source strength */
       switch (src_ptr->type) {
       case T_SEXT:
-        tilt = ((SEXT *)src_ptr->p_elem)->tilt;
-        k2 = ((SEXT *)src_ptr->p_elem)->k2 * ((SEXT *)src_ptr->p_elem)->length;
-        break;
       case T_KSEXT:
-        tilt = ((KSEXT *)src_ptr->p_elem)->tilt;
-        k2 = ((KSEXT *)src_ptr->p_elem)->k2 *
-          ((KSEXT *)src_ptr->p_elem)->length;
-        break;
       case T_KQUSE:
-        tilt = ((KQUSE *)src_ptr->p_elem)->tilt;
-        j1 = -((KQUSE *)src_ptr->p_elem)->k1 *
-          ((KQUSE *)src_ptr->p_elem)->length * sin(2. * tilt);
-        k2 = ((KQUSE *)src_ptr->p_elem)->k2 * ((KQUSE *)src_ptr->p_elem)->length;
+      case T_QUAD:
+      case T_KQUAD: {
+        /* integrated strengths with FSE, BORE, and LEFFECTIVE as tracking applies them */
+        MULTIPOLE_STRENGTHS ms;
+        multipoleStrengths(src_ptr, src_ptr->Pref_input, &ms);
+        tilt = ms.tilt;
+        if (src_ptr->type != T_SEXT && src_ptr->type != T_KSEXT)
+          j1 = -ms.K1L * sin(2. * tilt); /* SEXT/KSEXT K1 is not included here, as before */
+        k2 = ms.K2L;
         break;
+      }
       case T_SBEN:
       case T_RBEN:
         tilt = ((BEND *)src_ptr->p_elem)->tilt;
@@ -5233,16 +5330,6 @@ void computeSDrivingTerms(LINE_LIST *beamline) {
           ((CSRCSBEND *)src_ptr->p_elem)->length * sin(2. * tilt);
         k2 = ((CSRCSBEND *)src_ptr->p_elem)->k2 *
           ((CSRCSBEND *)src_ptr->p_elem)->length;
-        break;
-      case T_QUAD:
-        tilt = ((QUAD *)src_ptr->p_elem)->tilt;
-        j1 = -((QUAD *)src_ptr->p_elem)->k1 *
-          ((QUAD *)src_ptr->p_elem)->length * sin(2. * tilt);
-        break;
-      case T_KQUAD:
-        tilt = ((KQUAD *)src_ptr->p_elem)->tilt;
-        j1 = -((KQUAD *)src_ptr->p_elem)->k1 *
-          ((KQUAD *)src_ptr->p_elem)->length * sin(2. * tilt);
         break;
       default:
         break;
@@ -5407,15 +5494,37 @@ void computeDrivingTerms(DRIVING_TERMS *d, ELEMENT_LIST *elem, TWISS *twiss0, do
     a2L = b2L = b3L = b4L = 0;
     switch (eptr1->type) {
     case T_SEXT:
-      b3L = ((SEXT *)eptr1->p_elem)->k2 * ((SEXT *)eptr1->p_elem)->length / 2;
-      break;
     case T_KSEXT:
-      b3L = ((KSEXT *)eptr1->p_elem)->k2 * ((KSEXT *)eptr1->p_elem)->length / 2;
-      break;
     case T_KQUSE:
-      b2L = ((KQUSE *)eptr1->p_elem)->k1 * ((KQUSE *)eptr1->p_elem)->length;
-      b3L = ((KQUSE *)eptr1->p_elem)->k2 * ((KQUSE *)eptr1->p_elem)->length / 2;
+    case T_QUAD:
+    case T_KQUAD:
+    case T_OCT:
+    case T_KOCT: {
+      /* integrated strengths with FSE, BORE, and LEFFECTIVE as tracking applies them; the components
+       * used are as before (e.g., no SEXT K1, no KQUSE tilt) */
+      MULTIPOLE_STRENGTHS ms;
+      multipoleStrengths(eptr1, eptr1->Pref_input, &ms);
+      tilt = ms.tilt;
+      switch (eptr1->type) {
+      case T_QUAD:
+      case T_KQUAD:
+        b2L = ms.K1L * cos(2 * tilt);
+        a2L = ms.K1L * sin(2 * tilt);
+        break;
+      case T_KQUSE:
+        b2L = ms.K1L;
+        b3L = ms.K2L / 2;
+        break;
+      case T_SEXT:
+      case T_KSEXT:
+        b3L = ms.K2L / 2;
+        break;
+      default:
+        b4L = ms.K3L / 6;
+        break;
+      }
       break;
+    }
     case T_SBEN:
     case T_RBEN:
       b2L = ((BEND *)eptr1->p_elem)->k1 * ((BEND *)eptr1->p_elem)->length;
@@ -5432,22 +5541,6 @@ void computeDrivingTerms(DRIVING_TERMS *d, ELEMENT_LIST *elem, TWISS *twiss0, do
     case T_CSRCSBEND:
       b2L = ((CSRCSBEND *)eptr1->p_elem)->k1 * ((CSRCSBEND *)eptr1->p_elem)->length;
       b3L = ((CSRCSBEND *)eptr1->p_elem)->k2 * ((CSRCSBEND *)eptr1->p_elem)->length / 2;
-      break;
-    case T_QUAD:
-      tilt = ((QUAD *)eptr1->p_elem)->tilt;
-      b2L = ((QUAD *)eptr1->p_elem)->k1 * ((QUAD *)eptr1->p_elem)->length * cos(2 * tilt);
-      a2L = ((QUAD *)eptr1->p_elem)->k1 * ((QUAD *)eptr1->p_elem)->length * sin(2 * tilt);
-      break;
-    case T_KQUAD:
-      tilt = ((KQUAD *)eptr1->p_elem)->tilt;
-      b2L = ((KQUAD *)eptr1->p_elem)->k1 * ((KQUAD *)eptr1->p_elem)->length * cos(2 * tilt);
-      a2L = ((KQUAD *)eptr1->p_elem)->k1 * ((KQUAD *)eptr1->p_elem)->length * sin(2 * tilt);
-      break;
-    case T_OCT:
-      b4L = ((OCTU *)eptr1->p_elem)->k3 * ((OCTU *)eptr1->p_elem)->length / 6;
-      break;
-    case T_KOCT:
-      b4L = ((KOCT *)eptr1->p_elem)->k3 * ((OCTU *)eptr1->p_elem)->length / 6;
       break;
     default:
       break;
