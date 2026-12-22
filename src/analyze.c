@@ -1735,7 +1735,7 @@ void determineRadiationMatrix(VMATRIX *Mr, RUN *run, ELEMENT_LIST *eptr, double 
       nSlices = ((CSRCSBEND *)eptr->p_elem)->nSlices;
     break;
   case T_KQUAD:
-    nSlices = fabs(((KQUAD *)eptr->p_elem)->k1 * ((KQUAD *)eptr->p_elem)->length * 10);
+    nSlices = fabs(kquadK1((KQUAD *)eptr->p_elem, eptr->Pref_input) * ((KQUAD *)eptr->p_elem)->length * 10);
     if (nSlices < ((KQUAD *)eptr->p_elem)->nSlices)
       nSlices = ((KQUAD *)eptr->p_elem)->nSlices;
     break;

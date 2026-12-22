@@ -393,7 +393,7 @@ void output_profile(char *filename, char *line_name, LINE_LIST *beamline) {
       FSE = ((QUAD*)eptr->p_elem)->fse;
       break;
     case T_KQUAD:
-      K1 = ((KQUAD*)eptr->p_elem)->k1;
+      K1 = kquadK1((KQUAD*)eptr->p_elem, eptr->Pref_input);
       K1L = K1*((KQUAD*)eptr->p_elem)->length;
       xKick = ((KQUAD*)eptr->p_elem)->xkick*((KQUAD*)eptr->p_elem)->xKickCalibration;
       yKick = ((KQUAD*)eptr->p_elem)->ykick*((KQUAD*)eptr->p_elem)->yKickCalibration;
